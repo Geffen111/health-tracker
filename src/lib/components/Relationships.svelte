@@ -205,12 +205,16 @@
     return row;
   }
 
+  let activeGroup = $derived<'All' | Group>(
+    groupFilter === 'All' || measures.some((m) => m.group === groupFilter) ? groupFilter : 'All'
+  );
+
   let rows = $derived.by(() => {
     if (!target) return [];
     // Same-day, a measure against itself is trivially 1; next-day it's how a day carries over.
     return measures
       .filter((m) => lag === 1 || m.key !== target.key)
-      .filter((m) => groupFilter === 'All' || m.group === groupFilter)
+      .filter((m) => activeGroup === 'All' || m.group === activeGroup)
       .map(pairUp)
       .sort((a, b) => (b.r == null ? -1 : Math.abs(b.r)) - (a.r == null ? -1 : Math.abs(a.r)));
   });
@@ -291,7 +295,10 @@
       <div class="card-subtitle">
         How strongly each measure has gone with
         {lag ? 'the next day’s' : 'the same day’s'} <strong>{target?.label.toLowerCase() ?? '—'}</strong>, across your whole log.
-        Medications and food are on/off days, compared as days with against days without. Click a row to see it.
+        {#if features.medication && features.food}Medications and food are on/off days, compared as days with against days without.
+        {:else if features.medication}Medications are on/off days, compared as days with against days without.
+        {:else if features.food}Food is on/off days, compared as days with against days without.{/if}
+        Click a row to see it.
       </div>
     </div>
     <div class="controls">
@@ -308,7 +315,7 @@
   <div class="chips">
     {#each ['All', 'Symptoms', 'Sleep', 'Body', 'Activity', 'Medication', 'Food'] as g}
       {#if g === 'All' || measures.some((m) => m.group === g)}
-        <button class="chip" class:on={groupFilter === g} onclick={() => { groupFilter = g as any; showAll = false; }}>{g}</button>
+        <button class="chip" class:on={activeGroup === g} onclick={() => { groupFilter = g as any; showAll = false; }}>{g}</button>
       {/if}
     {/each}
   </div>

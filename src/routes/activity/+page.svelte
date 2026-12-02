@@ -16,14 +16,33 @@
   let categories = $state<any[]>([]);
   let activityTypes = $state<any[]>([]);
   let entries = $state<any[]>([]);
-  let activityDefaults = $state<string[]>(['Phone', 'Walking']);
   let loading = $state(true);
 
-  // type_id -> duration string (what's shown in each row's input)
-  let durations = $state<Record<number, string>>({});
+  // 30-minute slots (0..47 = 00:00..23:30). Daytime 6:00 AM – 11:00 PM is always
+  // visible; overnight 11:00 PM – 6:00 AM lives in a collapsed-by-default section.
+  const DAY_SLOTS = Array.from({ length: 34 }, (_, i) => i + 12); // 12 (6:00 AM) .. 45 (10:30 PM)
+  const NIGHT_SLOTS = [46, 47, ...Array.from({ length: 12 }, (_, i) => i)]; // 11:00 PM, 11:30 PM, 12:00 AM .. 5:30 AM
+  let slotMap = $state<Record<number, number>>({});
+  let showOvernight = $state(false);
+  let saveChain: Promise<void> = Promise.resolve();
 
-  let addTypeId = $state<number | null>(null);
-  let addDuration = $state('');
+  function slotLabel(index: number): string {
+    const h24 = Math.floor(index / 2);
+    const mins = index % 2 === 0 ? '00' : '30';
+    const ampm = h24 < 12 ? 'AM' : 'PM';
+    const h12 = h24 % 12 || 12;
+    return `${h12}:${mins} ${ampm}`;
+  }
+
+  function loadGroupColor(group: string | null | undefined): string {
+    if (group === 'physical') return 'var(--accent)';
+    if (group === 'cognitive') return 'var(--peri)';
+    return 'var(--amber)';
+  }
+
+  function fmtHours(h: number): string {
+    return Number.isInteger(h) ? String(h) : h.toFixed(1);
+  }
 
   // ── Manage panel ──
   // Categories and activity types were seed-only until now; this panel is the only place
@@ -48,17 +67,15 @@
 
   onMount(async () => {
     try {
-      const [cats, types, prefs, usage] = await Promise.all([
+      const [cats, types, usage] = await Promise.all([
         invoke<any[]>('list_activity_categories'),
         invoke<any[]>('list_activity_types', { categoryId: null }),
-        invoke<any>('get_app_prefs'),
         invoke<any[]>('list_activity_types_with_usage'),
       ]);
       categories = cats;
       activityTypes = types;
       typeUsage = usage;
-      if (prefs?.activity_defaults?.length) activityDefaults = prefs.activity_defaults;
-      await Promise.all([loadEntries(), loadExposures(), loadNotes()]);
+      await Promise.all([loadDayActivities(), loadExposures(), loadNotes()]);
     } catch (e) {
       console.error('Error loading activity data:', e);
     } finally {
@@ -66,65 +83,51 @@
     }
   });
 
-  async function loadEntries() {
-    entries = await invoke('get_activities_for_date', { date: selectedDate });
-    const map: Record<number, string> = {};
-    for (const e of entries) map[e.activity_type_id] = String(e.duration_hours);
-    durations = map;
+  async function loadDayActivities() {
+    const date = selectedDate;
+    const [dayEntries, daySlots] = await Promise.all([
+      invoke<any[]>('get_activities_for_date', { date }),
+      invoke<{ log_date: string; slot_index: number; activity_type_id: number }[]>('get_activity_slots_for_date', { date }),
+    ]);
+    if (date !== selectedDate) return;
+    entries = dayEntries;
+    const map: Record<number, number> = {};
+    for (const s of daySlots) map[s.slot_index] = s.activity_type_id;
+    slotMap = map;
   }
 
-  function typeByName(name: string): any | undefined {
-    return activityTypes.find((t: any) => t.name === name);
-  }
   function getType(typeId: number): any | undefined {
     return activityTypes.find((t: any) => t.id === typeId);
   }
-  function getCategoryName(catId: number | null | undefined): string {
-    return categories.find((c: any) => c.id === catId)?.name ?? '';
+  function getCategory(catId: number | null | undefined): any | undefined {
+    return categories.find((c: any) => c.id === catId);
   }
 
-  // The rows shown for the day: the configured defaults first (always present,
-  // ready for a time), then any other activity already logged for the day.
-  let rowTypeIds = $derived.by(() => {
-    const ids: number[] = [];
-    for (const name of activityDefaults) {
-      const t = typeByName(name);
-      if (t && !ids.includes(t.id)) ids.push(t.id);
-    }
-    for (const e of entries) if (!ids.includes(e.activity_type_id)) ids.push(e.activity_type_id);
-    return ids;
-  });
+  let filledCount = $derived(Object.keys(slotMap).length);
+  let overnightFilledCount = $derived(NIGHT_SLOTS.filter((i) => slotMap[i] != null).length);
+  let totalEntryHours = $derived(entries.reduce((sum, e) => sum + (Number(e.duration_hours) || 0), 0));
+  let isLegacyDay = $derived(filledCount === 0 && entries.length > 0);
 
-  // Types available to add (not already shown as a row).
-  let addableTypes = $derived(activityTypes.filter((t: any) => !rowTypeIds.includes(t.id)));
+  function setSlot(slotIndex: number, activityTypeId: number | null) {
+    const date = selectedDate;
+    const next = { ...slotMap };
+    if (activityTypeId == null) delete next[slotIndex];
+    else next[slotIndex] = activityTypeId;
+    slotMap = next;
 
-  async function saveRow(typeId: number) {
-    const raw = durations[typeId];
-    const v = raw == null || raw === '' ? 0 : parseFloat(raw);
-    await invoke('set_activity_duration', {
-      logDate: selectedDate,
-      activityTypeId: typeId,
-      durationHours: isNaN(v) ? 0 : v,
+    saveChain = saveChain.then(async () => {
+      try {
+        const updated = await invoke<any[]>('set_activity_slot', {
+          logDate: date,
+          slotIndex,
+          activityTypeId,
+        });
+        if (date === selectedDate) entries = updated;
+      } catch (e) {
+        showToast(`Couldn't save slot: ${e}`, 'error');
+        if (date === selectedDate) await loadDayActivities();
+      }
     });
-    await loadEntries();
-  }
-
-  async function clearRow(typeId: number) {
-    durations[typeId] = '';
-    await saveRow(typeId);
-  }
-
-  async function addActivity() {
-    if (!addTypeId) return;
-    const v = parseFloat(addDuration);
-    await invoke('set_activity_duration', {
-      logDate: selectedDate,
-      activityTypeId: addTypeId,
-      durationHours: isNaN(v) ? 0 : v,
-    });
-    addTypeId = null;
-    addDuration = '';
-    await loadEntries();
   }
 
   // ── Manage: categories & activity types ──
@@ -216,7 +219,7 @@
     }))
   );
 
-  function goDay(d: string) { selectedDate = d; pushDate(selectedDate); loadEntries(); loadExposures(); loadNotes(); }
+  function goDay(d: string) { selectedDate = d; pushDate(selectedDate); loadDayActivities(); loadExposures(); loadNotes(); }
   function prevDay() { goDay(shiftISO(selectedDate, -1)); }
   function nextDay() { goDay(shiftISO(selectedDate, 1)); }
 
@@ -410,10 +413,64 @@
   });
 </script>
 
+{#snippet slotRow(slotIdx: number, nextSlotIdx: number | null)}
+  {@const typeId = slotMap[slotIdx] ?? null}
+  {@const actType = typeId != null ? getType(typeId) : undefined}
+  {@const cat = actType ? getCategory(actType.category_id) : undefined}
+  {@const color = cat ? loadGroupColor(cat.load_group) : null}
+  <div class="slot-row" class:filled={typeId != null} class:hour-mark={slotIdx % 2 === 0}>
+    <span class="slot-time" class:half={slotIdx % 2 === 1}>{slotLabel(slotIdx)}</span>
+    <span class="slot-dot" style:background={color ?? 'transparent'} class:on={color != null}></span>
+    <div class="slot-select-wrap">
+      <select
+        class="slot-select"
+        class:empty={typeId == null}
+        value={typeId != null ? String(typeId) : ''}
+        onchange={(e) => setSlot(slotIdx, e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+        aria-label="Activity at {slotLabel(slotIdx)}"
+      >
+        <option value="">—</option>
+        {#each typesByCategory as group (group.cat.id)}
+          {#if group.types.length}
+            <optgroup label={group.cat.name}>
+              {#each group.types as t (t.id)}
+                <option value={String(t.id)}>{t.name}</option>
+              {/each}
+            </optgroup>
+          {/if}
+        {/each}
+      </select>
+      <span class="slot-chevron">▾</span>
+    </div>
+    <div class="slot-actions">
+      {#if typeId != null}
+        {#if nextSlotIdx !== null}
+          <button
+            class="slot-btn"
+            onclick={() => setSlot(nextSlotIdx, typeId)}
+            aria-label="Copy to {slotLabel(nextSlotIdx)}"
+            title="Copy to {slotLabel(nextSlotIdx)}"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M7 14l5 5 5-5"/></svg>
+          </button>
+        {/if}
+        <button
+          class="slot-btn clear"
+          onclick={() => setSlot(slotIdx, null)}
+          aria-label="Clear {slotLabel(slotIdx)}"
+          title="Clear slot"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 <div class="page-header">
   <div>
     <div class="page-title">Activity</div>
-    <div class="page-subtitle">Log time spent — energy cost is set automatically from the activity</div>
+    <div class="page-subtitle">Pick an activity for each 30 minutes — load is totalled automatically</div>
   </div>
   <div class="header-actions">
     <div class="day-nav">
@@ -432,57 +489,59 @@
   <div class="col">
     <div class="list-card">
       <div class="list-header">
-        <span class="card-heading">Today's activities</span>
-        <span class="list-count">{entries.length} logged</span>
+        <span class="card-heading">Daily schedule</span>
+        <span class="list-count">
+          {#if filledCount > 0}
+            {fmtHours(filledCount * 0.5)} h logged
+          {:else if entries.length > 0}
+            {fmtHours(totalEntryHours)} h (totals)
+          {:else}
+            No slots logged
+          {/if}
+        </span>
       </div>
       {#if loading}
         <p class="empty-list">Loading…</p>
       {:else}
-        {#each rowTypeIds as typeId}
-          {@const t = getType(typeId)}
-          <div class="act-row">
-            <div class="act-info">
-              <div class="act-name">{t?.name ?? 'Unknown'}</div>
-              <div class="act-cat">{getCategoryName(t?.category_id)}</div>
-            </div>
-            <div class="dur-field">
-              <input
-                type="number" step="0.25" min="0" placeholder="0"
-                bind:value={durations[typeId]}
-                onchange={() => saveRow(typeId)}
-              />
-              <span class="dur-unit">h</span>
-            </div>
-            {#if durations[typeId]}
-              <button class="row-clear" onclick={() => clearRow(typeId)} aria-label="Clear">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-              </button>
-            {:else}
-              <span class="row-clear-spacer"></span>
-            {/if}
+        {#if isLegacyDay}
+          <div class="legacy-note">
+            <strong>Earlier totals:</strong>
+            {entries.map((e) => `${getType(e.activity_type_id)?.name ?? 'Unknown'} (${fmtHours(e.duration_hours)} h)`).join(', ')}.
+            Selecting any 30-min slot replaces this day's totals with your slots.
           </div>
-        {/each}
-      {/if}
+        {/if}
 
-      <div class="add-row">
-        <div class="select-wrap">
-          <select bind:value={addTypeId} aria-label="Add activity">
-            <option value={null}>Add activity…</option>
-            {#each addableTypes as t}
-              <option value={t.id}>{t.name}</option>
-            {/each}
-          </select>
-          <span class="select-chevron">▾</span>
+        <div class="slots-list">
+          {#each DAY_SLOTS as slotIdx, i (slotIdx)}
+            {@render slotRow(slotIdx, i + 1 < DAY_SLOTS.length ? DAY_SLOTS[i + 1] : null)}
+          {/each}
         </div>
-        <div class="dur-field">
-          <input type="number" step="0.25" min="0" placeholder="0" bind:value={addDuration} />
-          <span class="dur-unit">h</span>
+
+        <div class="overnight-section">
+          <button
+            class="overnight-toggle"
+            onclick={() => (showOvernight = !showOvernight)}
+            aria-expanded={showOvernight}
+          >
+            <span class="overnight-left">
+              <span class="overnight-chevron" class:open={showOvernight}>▸</span>
+              <span class="overnight-title">Overnight · 11:00 PM – 6:00 AM</span>
+            </span>
+            {#if overnightFilledCount > 0}
+              <span class="overnight-badge">{overnightFilledCount} logged</span>
+            {:else}
+              <span class="overnight-hint">{showOvernight ? 'Hide' : 'Show'}</span>
+            {/if}
+          </button>
+          {#if showOvernight}
+            <div class="slots-list overnight-slots">
+              {#each NIGHT_SLOTS as slotIdx, i (slotIdx)}
+                {@render slotRow(slotIdx, i + 1 < NIGHT_SLOTS.length ? NIGHT_SLOTS[i + 1] : null)}
+              {/each}
+            </div>
+          {/if}
         </div>
-        <button class="add-btn" onclick={addActivity} disabled={!addTypeId}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-          Add
-        </button>
-      </div>
+      {/if}
     </div>
   </div>
 
@@ -522,6 +581,18 @@
         </div>
         <span class="total-tag">{loadBuckets.cog > loadBuckets.phys ? 'Cognitive-heavy' : loadBuckets.phys > 0 ? 'Physically active' : 'Light day'}</span>
       </div>
+      {#if entries.length > 0}
+        <div class="day-totals">
+          {#each entries as e (e.activity_type_id)}
+            {@const t = getType(e.activity_type_id)}
+            {@const c = getCategory(t?.category_id)}
+            <span class="day-total-chip">
+              <span class="chip-dot" style:background={loadGroupColor(c?.load_group)}></span>
+              {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h</strong>
+            </span>
+          {/each}
+        </div>
+      {/if}
       <div class="load-note">
         Load = hours &times; the category's energy weight &times; the activity's energy cost
         (Low 0.7 / Medium 1.0 / High 2.0). Tune those in <strong>Manage activities</strong> below;
@@ -669,7 +740,7 @@
 {/if}
 
 <div class="manage-card">
-  <button class="manage-toggle" onclick={() => showManage = !showManage}>
+  <button class="manage-toggle" onclick={() => { showManage = !showManage; if (showManage) reloadDefinitions(); }}>
     <div class="manage-left">
       <span class="manage-icon">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h16M4 16h16"/><circle cx="14" cy="8" r="2.4"/><circle cx="9" cy="16" r="2.4"/></svg>
@@ -787,25 +858,47 @@
   .card-heading { font-family:'Source Serif 4',serif; font-size:17px; font-weight:600; color:var(--tp); }
   .card-subtitle { font-size:12.5px; color:var(--ts); margin-top:2px; }
 
-  .list-card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:8px 0; box-shadow:var(--shadow); }
+  .list-card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:8px 0 10px; box-shadow:var(--shadow); }
   .list-header { display:flex; justify-content:space-between; align-items:center; padding:14px 20px 12px; }
-  .list-count { font-size:12px; color:var(--tm); font-weight:600; }
+  .list-count { font-size:12px; color:var(--tm); font-weight:600; font-variant-numeric:tabular-nums; }
   .empty-list { color:var(--ts); text-align:center; padding:24px; font-size:13px; }
 
-  .act-row { display:flex; align-items:center; gap:14px; padding:11px 20px; border-top:1px solid var(--border); }
-  .act-info { flex:1; min-width:0; }
-  .act-name { font-size:13.5px; font-weight:600; color:var(--tp); }
-  .act-cat { font-size:11.5px; color:var(--tm); }
-  .dur-field { display:flex; align-items:center; background:var(--inset); border:1px solid var(--border); border-radius:11px; padding:3px 6px; width:92px; }
-  .dur-field input { width:100%; background:transparent; border:none; padding:6px; font-size:13.5px; color:var(--tp); font-variant-numeric:tabular-nums; text-align:right; }
-  .dur-unit { font-size:12px; color:var(--tm); padding-right:4px; }
-  .row-clear { width:26px;height:26px;border-radius:50%;border:none;background:transparent;color:var(--tm);display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0; }
-  .row-clear-spacer { width:26px; flex-shrink:0; }
+  .legacy-note { margin:0 16px 10px; padding:10px 13px; border-radius:11px; background:var(--amber-soft); color:var(--amber-fg); font-size:12px; line-height:1.5; }
+  .legacy-note strong { font-weight:700; }
 
-  .add-row { display:flex; align-items:center; gap:10px; padding:14px 20px; border-top:1px solid var(--border); }
-  .select-wrap { position:relative; flex:1; }
-  .select-wrap select { width:100%; background:var(--inset); border:1px solid var(--border); border-radius:12px; padding:11px 34px 11px 13px; font-size:13.5px; color:var(--tp); cursor:pointer; appearance:none; }
-  .select-chevron { position:absolute; right:13px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:11px; }
+  .slots-list { display:flex; flex-direction:column; }
+  .slot-row { display:flex; align-items:center; gap:10px; padding:4px 16px 4px 20px; border-top:1px dashed var(--border); }
+  .slot-row.hour-mark { border-top:1px solid var(--border); }
+  .slot-row.filled { background:var(--inset); }
+  .slot-time { width:66px; flex-shrink:0; font-size:12px; font-weight:700; color:var(--ts); font-variant-numeric:tabular-nums; }
+  .slot-time.half { font-weight:500; color:var(--tm); }
+  .slot-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; opacity:0; transition:opacity .12s; }
+  .slot-dot.on { opacity:1; }
+  .slot-select-wrap { position:relative; flex:1; min-width:0; }
+  .slot-select { width:100%; background:transparent; border:1px solid transparent; border-radius:9px; padding:6px 28px 6px 10px; font-size:13px; font-weight:600; color:var(--tp); cursor:pointer; appearance:none; transition:background .12s, border-color .12s; }
+  .slot-select.empty { font-weight:400; color:var(--tm); }
+  .slot-select:hover, .slot-select:focus { background:var(--card); border-color:var(--border); outline:none; }
+  .slot-chevron { position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:10px; }
+  .slot-actions { width:56px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:2px; }
+  .slot-btn { width:26px; height:26px; border-radius:7px; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
+  .slot-btn:hover { background:var(--card); color:var(--accent-fg); }
+  .slot-btn.clear:hover { color:var(--red-fg); }
+
+  .overnight-section { border-top:1px solid var(--border); margin-top:4px; }
+  .overnight-toggle { width:100%; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 20px; background:transparent; border:none; cursor:pointer; font-family:inherit; text-align:left; color:var(--ts); }
+  .overnight-toggle:hover { background:var(--inset); }
+  .overnight-left { display:flex; align-items:center; gap:8px; }
+  .overnight-chevron { display:inline-block; font-size:12px; color:var(--tm); transition:transform .15s; }
+  .overnight-chevron.open { transform:rotate(90deg); }
+  .overnight-title { font-size:12.5px; font-weight:700; color:var(--ts); }
+  .overnight-hint { font-size:12px; font-weight:600; color:var(--tm); }
+  .overnight-badge { font-size:11px; font-weight:700; color:var(--accent-fg); background:var(--accent-soft); padding:2px 9px; border-radius:999px; }
+
+  .day-totals { display:flex; flex-wrap:wrap; gap:6px; }
+  .day-total-chip { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--ts); background:var(--inset); border:1px solid var(--border); border-radius:999px; padding:4px 10px; }
+  .day-total-chip strong { color:var(--tp); font-weight:700; font-variant-numeric:tabular-nums; }
+  .chip-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+
   .add-btn { display:inline-flex; align-items:center; gap:6px; background:var(--accent); color:#fff; border:none; border-radius:999px; padding:10px 16px; font-size:13px; font-weight:700; cursor:pointer; white-space:nowrap; }
   .add-btn:disabled { opacity:.5; cursor:not-allowed; }
 

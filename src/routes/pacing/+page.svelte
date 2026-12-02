@@ -6,6 +6,7 @@
   import { recallView, rememberView, oneOf } from '$lib/viewState';
   import { exportChartPng } from '$lib/chartExport';
   import { showToast } from '$lib/stores/toast.svelte';
+  import { features } from '$lib/stores/features.svelte';
   import Relationships from '$lib/components/Relationships.svelte';
 
   // This page replaced the PEM Model screen. It predicts nothing: the old risk score
@@ -45,10 +46,10 @@
       [rows, logs, foodItems, foodDays, foodCategories, foodFlags] = await Promise.all([
         invoke<ActivityRow[]>('get_activity_history', { from: null }),
         invoke<any[]>('list_daily_logs', { limit: 100000, offset: 0 }),
-        invoke<FoodItem[]>('list_foods'),
-        invoke<FoodDay[]>('get_food_days'),
-        invoke<FoodTag[]>('list_food_categories'),
-        invoke<FoodTag[]>('list_food_flags'),
+        features.food ? invoke<FoodItem[]>('list_foods') : [],
+        features.food ? invoke<FoodDay[]>('get_food_days') : [],
+        features.food ? invoke<FoodTag[]>('list_food_categories') : [],
+        features.food ? invoke<FoodTag[]>('list_food_flags') : [],
       ]);
     } catch (e) {
       console.error('Pacing load error:', e);
@@ -519,6 +520,7 @@
     {/if}
   </div>
 
+  {#if features.food}
   <div class="card">
     <div class="card-head">
       <div>
@@ -578,6 +580,7 @@
       </div>
     {/if}
   </div>
+  {/if}
 
   <div class="card">
     <div class="card-head">

@@ -364,13 +364,13 @@ pub async fn upsert_dose(
     dose: MedicationDose,
 ) -> Result<i64, String> {
     sqlx::query(
-        "INSERT INTO medication_doses (medication_id, log_date, time_taken, dose_amount, notes)
-         VALUES (?, ?, ?, ?, ?)
+        "INSERT INTO medication_doses (medication_id, log_date, time_taken, dose_amount, notes, tablet_counts)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(medication_id, log_date, time_taken) DO UPDATE SET
-         dose_amount=excluded.dose_amount, notes=excluded.notes"
+         dose_amount=excluded.dose_amount, notes=excluded.notes, tablet_counts=excluded.tablet_counts"
     )
     .bind(dose.medication_id).bind(&dose.log_date).bind(&dose.time_taken)
-    .bind(dose.dose_amount).bind(&dose.notes)
+    .bind(dose.dose_amount).bind(&dose.notes).bind(&dose.tablet_counts)
     .execute(&*pool)
     .await
     .map(|r| r.last_insert_rowid())
@@ -514,6 +514,30 @@ fn split_dose(med: &Medication, supplies: &[&MedicationSupply], amount: Option<f
     out
 }
 
+/// Tablets of each supply used by a logged dose: uses the explicit `tablet_counts` chosen
+/// when the dose was logged if present and matching a current supply; otherwise falls back
+/// to splitting `dose_amount` largest-first (`split_dose`).
+fn dose_tablets(med: &Medication, supplies: &[&MedicationSupply], dose: &MedicationDose) -> Vec<f64> {
+    if let Some(raw) = dose.tablet_counts.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, f64>>(raw) {
+            let mut out = vec![0.0; supplies.len()];
+            let mut matched = false;
+            for (i, s) in supplies.iter().enumerate() {
+                if let Some(&n) = map.get(&s.id.to_string()) {
+                    if n.is_finite() && n > 0.0 {
+                        out[i] = n;
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                return out;
+            }
+        }
+    }
+    split_dose(med, supplies, dose.dose_amount)
+}
+
 #[derive(Debug, Serialize)]
 pub struct SupplyView {
     #[serde(flatten)]
@@ -568,7 +592,7 @@ async fn supply_views(pool: &SqlitePool, medication_id: Option<i64>) -> Result<V
         }
         let med_doses: Vec<&MedicationDose> = doses.iter().filter(|d| d.medication_id == med.id).collect();
         // Tablets per supply for each of this med's doses, worked out once.
-        let split: Vec<Vec<f64>> = med_doses.iter().map(|d| split_dose(med, &mine, d.dose_amount)).collect();
+        let split: Vec<Vec<f64>> = med_doses.iter().map(|d| dose_tablets(med, &mine, d)).collect();
         let med_slots: Vec<&MedicationScheduleItem> = slots.iter().filter(|s| s.medication_id == med.id).collect();
         let needs_strength = !dosed_in_tablets(med);
 
@@ -782,5 +806,25 @@ mod tests {
         // Without a strength each dose is one tablet; in tablets the amount is the count.
         assert_eq!(split_dose(&m, &[&supply(1, None)], Some(15.0)), vec![1.0]);
         assert_eq!(split_dose(&med("tablets", None), &[&supply(1, None)], Some(2.0)), vec![2.0]);
+    }
+
+    #[test]
+    fn explicit_tablet_counts_override_default_split() {
+        let m = med("mg", Some(12.0));
+        let (s4, s8) = (supply(10, Some(4.0)), supply(20, Some(8.0)));
+        let dose_with = |amount: f64, tc: Option<&str>| MedicationDose {
+            id: 1, medication_id: 1, log_date: "2026-10-01".into(), time_taken: Some("07:00".into()),
+            dose_amount: Some(amount), notes: None, tablet_counts: tc.map(String::from),
+        };
+        // Explicit 1x8mg + 1x4mg = 12mg
+        assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, Some(r#"{"10":1,"20":1}"#))), vec![1.0, 1.0]);
+        // Explicit 3x4mg = 12mg (overrides largest-first)
+        assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, Some(r#"{"10":3}"#))), vec![3.0, 0.0]);
+        // Explicit 2x4mg = 8mg (overrides 1x8mg)
+        assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(8.0, Some(r#"{"10":2}"#))), vec![2.0, 0.0]);
+        // Unknown supply id falls back to split_dose
+        assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, Some(r#"{"999":1}"#))), vec![1.0, 1.0]);
+        // NULL falls back to split_dose
+        assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, None)), vec![1.0, 1.0]);
     }
 }

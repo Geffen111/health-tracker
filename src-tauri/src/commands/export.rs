@@ -1,7 +1,7 @@
 use crate::db::get_data_dir;
 use crate::models::{
-    ActivityCategory, ActivityEntry, ActivityType, BloodPressure, DailyLog, Medication,
-    MedicationDose, MedicationHistoryEntry, WatchCalibration,
+    ActivityCategory, ActivityEntry, ActivitySlot, ActivityType, BloodPressure, DailyLog,
+    Medication, MedicationDose, MedicationHistoryEntry, WatchCalibration,
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -19,6 +19,7 @@ struct Tables {
     activity_categories: Vec<ActivityCategory>,
     activity_types: Vec<ActivityType>,
     activity_log: Vec<ActivityEntry>,
+    activity_slots: Vec<ActivitySlot>,
     watch_calibration: Vec<WatchCalibration>,
 }
 
@@ -42,6 +43,7 @@ async fn fetch_all(pool: &SqlitePool) -> Result<Tables, String> {
         activity_categories: q(pool, "SELECT * FROM activity_categories ORDER BY id").await?,
         activity_types: q(pool, "SELECT * FROM activity_types ORDER BY id").await?,
         activity_log: q(pool, "SELECT * FROM activity_log ORDER BY log_date, id").await?,
+        activity_slots: q(pool, "SELECT * FROM activity_slots ORDER BY log_date, slot_index").await?,
         watch_calibration: q(pool, "SELECT * FROM watch_calibration ORDER BY cal_date, id").await?,
     })
 }
@@ -81,6 +83,7 @@ pub async fn export_csv(pool: State<'_, SqlitePool>) -> Result<String, String> {
     write(&dir, "activity_categories.csv", &t.activity_categories)?;
     write(&dir, "activity_types.csv", &t.activity_types)?;
     write(&dir, "activity_log.csv", &t.activity_log)?;
+    write(&dir, "activity_slots.csv", &t.activity_slots)?;
     write(&dir, "watch_calibration.csv", &t.watch_calibration)?;
 
     Ok(dir.to_string_lossy().to_string())
@@ -102,6 +105,7 @@ pub async fn export_json(pool: State<'_, SqlitePool>) -> Result<String, String> 
         activity_categories: &'a [ActivityCategory],
         activity_types: &'a [ActivityType],
         activity_log: &'a [ActivityEntry],
+        activity_slots: &'a [ActivitySlot],
         watch_calibration: &'a [WatchCalibration],
     }
 
@@ -115,6 +119,7 @@ pub async fn export_json(pool: State<'_, SqlitePool>) -> Result<String, String> 
         activity_categories: &t.activity_categories,
         activity_types: &t.activity_types,
         activity_log: &t.activity_log,
+        activity_slots: &t.activity_slots,
         watch_calibration: &t.watch_calibration,
     };
 

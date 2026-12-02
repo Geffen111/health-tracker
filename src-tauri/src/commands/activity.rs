@@ -1,4 +1,4 @@
-use crate::models::{ActivityCategory, ActivityType, ActivityEntry};
+use crate::models::{ActivityCategory, ActivityType, ActivityEntry, ActivitySlot};
 use sqlx::SqlitePool;
 use tauri::State;
 
@@ -113,6 +113,108 @@ pub async fn delete_activity_entry(pool: State<'_, SqlitePool>, id: i64) -> Resu
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ── 30-minute activity slots ──
+//
+// Each day has 48 half-hour slots (`slot_index` 0..47 = 00:00..23:30). Setting or
+// clearing a slot updates `activity_slots` and rebuilds that day's rows in
+// `activity_log` (0.5 h per slot) inside one transaction, so Pacing, weekly summaries,
+// and load bars stay in sync while older days that predate slots remain untouched.
+
+#[tauri::command]
+pub async fn get_activity_slots_for_date(
+    pool: State<'_, SqlitePool>,
+    date: String,
+) -> Result<Vec<ActivitySlot>, String> {
+    sqlx::query_as::<_, ActivitySlot>(
+        "SELECT log_date, slot_index, activity_type_id
+         FROM activity_slots WHERE log_date = ? ORDER BY slot_index",
+    )
+    .bind(&date)
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn write_activity_slot(
+    pool: &SqlitePool,
+    log_date: &str,
+    slot_index: i64,
+    activity_type_id: Option<i64>,
+) -> Result<Vec<ActivityEntry>, String> {
+    if !(0..48).contains(&slot_index) {
+        return Err(format!("Invalid slot_index: {} (expected 0..47).", slot_index));
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    match activity_type_id {
+        Some(tid) => {
+            sqlx::query(
+                "INSERT INTO activity_slots (log_date, slot_index, activity_type_id)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(log_date, slot_index) DO UPDATE SET activity_type_id = excluded.activity_type_id",
+            )
+            .bind(log_date)
+            .bind(slot_index)
+            .bind(tid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            sqlx::query("DELETE FROM activity_slots WHERE log_date = ? AND slot_index = ?")
+                .bind(log_date)
+                .bind(slot_index)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Rebuild the day's rolled-up rows in `activity_log` from its slots (0.5 h each).
+    sqlx::query("DELETE FROM activity_log WHERE log_date = ?")
+        .bind(log_date)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost)
+         SELECT s.log_date,
+                s.activity_type_id,
+                COUNT(*) * 0.5,
+                COALESCE(at.default_energy_cost, 'Medium')
+         FROM activity_slots s
+         JOIN activity_types at ON at.id = s.activity_type_id
+         WHERE s.log_date = ?
+         GROUP BY s.activity_type_id",
+    )
+    .bind(log_date)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    sqlx::query_as::<_, ActivityEntry>(
+        "SELECT * FROM activity_log WHERE log_date = ? ORDER BY duration_hours DESC",
+    )
+    .bind(log_date)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_activity_slot(
+    pool: State<'_, SqlitePool>,
+    log_date: String,
+    slot_index: i64,
+    activity_type_id: Option<i64>,
+) -> Result<Vec<ActivityEntry>, String> {
+    write_activity_slot(&pool, &log_date, slot_index, activity_type_id).await
 }
 // ── Category & activity-type management ──
 //
@@ -282,8 +384,14 @@ pub async fn update_activity_type(
 /// never silently erase entries out of the history.
 #[tauri::command]
 pub async fn delete_activity_type(pool: State<'_, SqlitePool>, id: i64) -> Result<(), String> {
-    let used: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE activity_type_id = ?")
-        .bind(id)
+    let used: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM (
+           SELECT log_date FROM activity_log WHERE activity_type_id = ?
+           UNION
+           SELECT log_date FROM activity_slots WHERE activity_type_id = ?
+         )",
+    )
+        .bind(id).bind(id)
         .fetch_one(&*pool).await.map_err(|e| e.to_string())?;
     if used.0 > 0 {
         return Err(format!(
@@ -295,4 +403,66 @@ pub async fn delete_activity_type(pool: State<'_, SqlitePool>, id: i64) -> Resul
     sqlx::query("DELETE FROM activity_types WHERE id = ?")
         .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn slots_sync_half_hour_totals_into_activity_log() {
+        let pool = pool().await;
+        let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
+            .fetch_one(&pool).await.unwrap();
+        let phone: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Phone'")
+            .fetch_one(&pool).await.unwrap();
+
+        // Older day with total-only activity_log should stay untouched.
+        sqlx::query("INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost) VALUES ('2026-10-01', ?, 2.0, 'High')")
+            .bind(walking.0).execute(&pool).await.unwrap();
+
+        // Log 3 slots of Walking (1.5 h) and 1 slot of Phone (0.5 h) on 2026-10-02.
+        write_activity_slot(&pool, "2026-10-02", 12, Some(walking.0)).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 13, Some(walking.0)).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 14, Some(walking.0)).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-02", 15, Some(phone.0)).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].activity_type_id, walking.0);
+        assert!((entries[0].duration_hours - 1.5).abs() < 1e-9);
+        assert_eq!(entries[0].energy_cost.as_deref(), Some("High"));
+        assert_eq!(entries[1].activity_type_id, phone.0);
+        assert!((entries[1].duration_hours - 0.5).abs() < 1e-9);
+        assert_eq!(entries[1].energy_cost.as_deref(), Some("Low"));
+
+        // Reassign slot 14 from Walking to Phone -> 1.0 h each.
+        let entries = write_activity_slot(&pool, "2026-10-02", 14, Some(phone.0)).await.unwrap();
+        let by_id = |id: i64| entries.iter().find(|e| e.activity_type_id == id).unwrap().duration_hours;
+        assert!((by_id(walking.0) - 1.0).abs() < 1e-9);
+        assert!((by_id(phone.0) - 1.0).abs() < 1e-9);
+
+        // Clearing all slots removes that day's activity_log rows while leaving 2026-10-01 intact.
+        for s in [12, 13, 14, 15] {
+            write_activity_slot(&pool, "2026-10-02", s, None).await.unwrap();
+        }
+        let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE log_date = '2026-10-02'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining.0, 0);
+        let older: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE log_date = '2026-10-01'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(older.0, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_range_slot_index() {
+        let pool = pool().await;
+        assert!(write_activity_slot(&pool, "2026-10-02", -1, None).await.is_err());
+        assert!(write_activity_slot(&pool, "2026-10-02", 48, None).await.is_err());
+    }
 }

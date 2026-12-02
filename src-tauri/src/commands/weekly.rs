@@ -169,6 +169,10 @@ pub struct WeekMetrics {
     /// the next week only lists what is new.
     #[serde(default)]
     pub reported_lab_keys: Vec<String>,
+    /// True when the Food & drink module was switched off when this summary was built, so
+    /// food logging is omitted from the prompt and built-in narrative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub food_omitted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -765,7 +769,7 @@ fn day_note(
     })
 }
 
-async fn build_metrics(pool: &SqlitePool, ws: NaiveDate) -> Result<WeekMetrics, String> {
+async fn build_metrics(pool: &SqlitePool, ws: NaiveDate, food_enabled: bool) -> Result<WeekMetrics, String> {
     let we = ws + Duration::days(6);
     let days = load_days(pool, ws - Duration::days((7 * BASELINE_WEEKS).max(CORR_DAYS)), we).await?;
 
@@ -790,7 +794,11 @@ async fn build_metrics(pool: &SqlitePool, ws: NaiveDate) -> Result<WeekMetrics, 
         .map(|(d, e)| format!("{}: {}", d, e))
         .collect();
 
-    let (food, food_days) = build_food(pool, ws, we, worst.map(iso).as_deref()).await?;
+    let (food, food_days) = if food_enabled {
+        build_food(pool, ws, we, worst.map(iso).as_deref()).await?
+    } else {
+        (FoodWeek::default(), 0)
+    };
     let meds = build_meds(pool, ws, we, &logged_days).await?;
 
     let activity_by_category: Vec<(String, f64)> = sqlx::query_as(
@@ -846,6 +854,7 @@ async fn build_metrics(pool: &SqlitePool, ws: NaiveDate) -> Result<WeekMetrics, 
         correlations,
         correlations_tested,
         reported_lab_keys: reported,
+        food_omitted: !food_enabled,
     })
 }
 
@@ -857,7 +866,28 @@ fn build_prompt(m: &WeekMetrics) -> String {
     for lab in &mut for_model.new_lab_results {
         lab.source.clear();
     }
-    let data = serde_json::to_string_pretty(&for_model).unwrap_or_default();
+    let mut val = serde_json::to_value(&for_model).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("food_omitted");
+        if m.food_omitted {
+            obj.remove("food");
+            if let Some(comp) = obj.get_mut("completeness").and_then(|v| v.as_object_mut()) {
+                comp.remove("food_days");
+            }
+        }
+    }
+    let data = serde_json::to_string_pretty(&val).unwrap_or_default();
+    let (food_note, food_section) = if m.food_omitted {
+        (
+            "- exposures are things they logged; mention them descriptively only. Food logging is switched off — do not mention food or missing food logs.",
+            r#"    {"title": "Exposures", "icon": "🌿", "severity": "neutral", "points": ["..."]},"#,
+        )
+    } else {
+        (
+            "- exposures and food are things they logged; mention them descriptively only. food.flag_days is, per flag (gluten, high-histamine...), how many of the week's days had at least one item carrying it; flags are assigned per item by AI or by the person and are approximate.",
+            r#"    {"title": "Food & exposures", "icon": "🍽️", "severity": "neutral", "points": ["..."]},"#,
+        )
+    };
     format!(
         r#"You are writing a weekly summary of one person's ME/CFS (chronic fatigue) health log, for them to read first thing on Monday morning. Higher fatigue / headache ratings are worse; the sleep score is better when higher. Weeks run Monday to Sunday: {start} to {end}.
 
@@ -870,7 +900,7 @@ How to read the data:
 - meds.changes are starts, stops and dose changes this week.
 - correlations: Pearson r of fatigue against a measure over the last {cd} days (lag 0 = same day, lag 1 = the measure from the day before). Only pairs with |r| >= 0.3 are listed, out of correlations_tested. Describe them tentatively with n, as associations, never as causes.
 - new_lab_results: results newly noticed in the records vault (from the last lab extraction); vault_changes: notes added or edited this week (titles only). If vault_changes contains a pathology note but new_lab_results is empty, say the results may not have been extracted yet (Records page → Labs).
-- exposures and food are things they logged; mention them descriptively only. food.flag_days is, per flag (gluten, high-histamine...), how many of the week's days had at least one item carrying it; flags are assigned per item by AI or by the person and are approximate.
+{food_note}
 - Blood pressure (sys/dia) comes from a watch calibrated against a cuff, and each calibration shifts every later watch reading by the cuff's error that day. The figures given are already adjusted to remove those shifts, so treat them as comparable across weeks.
 
 Important: in this person's log, exertion (steps, activity hours, activity load) has shown no measurable correlation with the NEXT day's fatigue, and low activity tends to FOLLOW a bad day rather than precede one. Do not claim that an activity level caused or predicts a crash. Do not forecast next week. Do not diagnose or recommend treatment changes; for medication or results, suggest raising things with their clinician rather than acting.
@@ -885,7 +915,7 @@ Respond with JSON only (no markdown fences), exactly this shape. severity is one
     {{"title": "Fatigue & symptoms", "icon": "🔋", "severity": "neutral", "points": ["..."]}},
     {{"title": "Sleep & rest", "icon": "🌙", "severity": "neutral", "points": ["..."]}},
     {{"title": "Activity & pacing", "icon": "📈", "severity": "neutral", "points": ["..."]}},
-    {{"title": "Food & exposures", "icon": "🍽️", "severity": "neutral", "points": ["..."]}},
+{food_section}
     {{"title": "Medications", "icon": "💊", "severity": "neutral", "points": ["..."]}},
     {{"title": "Records & results", "icon": "🧪", "severity": "neutral", "points": ["..."]}},
     {{"title": "Trends & correlations", "icon": "🔍", "severity": "neutral", "points": ["..."]}}
@@ -899,6 +929,8 @@ Data:
         end = m.week_end,
         bw = BASELINE_WEEKS,
         cd = CORR_DAYS,
+        food_note = food_note,
+        food_section = food_section,
         data = data,
     )
 }
@@ -973,12 +1005,15 @@ fn row_to_summary(r: (String, String, String, String, String, i64, Option<String
 async fn generate(pool: &SqlitePool, ws: NaiveDate, use_ai: bool) -> Result<WeeklySummary, String> {
     let _busy = Busy::acquire().ok_or_else(|| "A weekly summary is already being generated.".to_string())?;
     let api_key = if use_ai { Some(require_key().await?) } else { None };
+    let food_enabled = features::current().food;
     // Tag any new food items first so the week's flag counts include them. A failure here
     // only means fewer flags counted; it shouldn't stop the summary.
-    if let Err(e) = food_tags::tag_untagged(pool).await {
-        eprintln!("Food tagging before weekly summary failed: {}", e);
+    if food_enabled {
+        if let Err(e) = food_tags::tag_untagged(pool).await {
+            eprintln!("Food tagging before weekly summary failed: {}", e);
+        }
     }
-    let metrics = build_metrics(pool, ws).await?;
+    let metrics = build_metrics(pool, ws, food_enabled).await?;
     if metrics.completeness.days_in_week == 0 {
         return Err("Nothing was logged in that week.".to_string());
     }
@@ -1114,7 +1149,7 @@ mod tests {
         sqlx::query("INSERT INTO exposures (log_date, description) VALUES (?, 'Paint fumes')")
             .bind(iso(ws + Duration::days(2))).execute(&pool).await.unwrap();
 
-        let m = build_metrics(&pool, ws).await.unwrap();
+        let m = build_metrics(&pool, ws, true).await.unwrap();
         assert_eq!(m.week_end, "2026-09-27");
         assert_eq!(m.completeness.days_in_week, 7);
         assert_eq!(m.bad_days, 7);
@@ -1141,7 +1176,7 @@ mod tests {
                      VALUES ('Ferritin', '2026-09-24', 80, '80', 'ug/L', 'Pathology/a.md', '2026-09-28')")
             .execute(&pool).await.unwrap();
         let ws = d("2026-09-21");
-        let first = build_metrics(&pool, ws).await.unwrap();
+        let first = build_metrics(&pool, ws, true).await.unwrap();
         assert_eq!(first.new_lab_results.len(), 1);
         assert_eq!(first.completeness.days_in_week, 0);
 
@@ -1149,7 +1184,39 @@ mod tests {
         sqlx::query("INSERT INTO weekly_summaries (week_start, week_end, generated_at, metrics_json, narrative_json)
                      VALUES ('2026-09-21', '2026-09-27', 'x', ?, '{}')")
             .bind(serde_json::to_string(&first).unwrap()).execute(&pool).await.unwrap();
-        let next = build_metrics(&pool, ws + Duration::days(7)).await.unwrap();
+        let next = build_metrics(&pool, ws + Duration::days(7), true).await.unwrap();
         assert!(next.new_lab_results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn omits_food_from_metrics_and_prompt_when_food_is_off() {
+        let pool = pool().await;
+        let ws = d("2026-09-21");
+        sqlx::query("INSERT INTO daily_logs (log_date, fatigue_rating) VALUES (?, 5)")
+            .bind(iso(ws)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO foods (name, kind) VALUES ('Toast', 'food')")
+            .execute(&pool).await.unwrap();
+        let fid: (i64,) = sqlx::query_as("SELECT id FROM foods WHERE name = 'Toast'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO food_log (log_date, food_id) VALUES (?, ?)")
+            .bind(iso(ws)).bind(fid.0).execute(&pool).await.unwrap();
+
+        let with_food = build_metrics(&pool, ws, true).await.unwrap();
+        assert!(!with_food.food_omitted);
+        assert_eq!(with_food.completeness.food_days, 1);
+        assert_eq!(with_food.food.top_items.len(), 1);
+        let prompt_on = build_prompt(&with_food);
+        assert!(prompt_on.contains("\"food_days\""));
+        assert!(prompt_on.contains("Food & exposures"));
+
+        let without_food = build_metrics(&pool, ws, false).await.unwrap();
+        assert!(without_food.food_omitted);
+        assert_eq!(without_food.completeness.food_days, 0);
+        assert!(without_food.food.top_items.is_empty());
+        let prompt_off = build_prompt(&without_food);
+        assert!(!prompt_off.contains("\"food_days\""));
+        assert!(!prompt_off.contains("\"food\":"));
+        assert!(!prompt_off.contains("Food & exposures"));
+        assert!(prompt_off.contains("Food logging is switched off"));
     }
 }

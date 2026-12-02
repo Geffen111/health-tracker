@@ -9,7 +9,11 @@
   import { confirmAction } from '$lib/stores/confirm.svelte';
   import { menuPosFor, menuStyle, type MenuPos } from '$lib/menuPosition';
   import MedSupply from '$lib/components/MedSupply.svelte';
-  import { supplyName, supplyLevel, supplyAlerts, type Supply } from '$lib/medSupply';
+  import {
+    supplyName, supplyLevel, supplyAlerts, strengthSupplies,
+    defaultTabletSplit, tabletsTotalAmount, serializeTabletCounts,
+    formatTabletBreakdown, fractionalSingleHint, type Supply,
+  } from '$lib/medSupply';
 
   let medications = $state<any[]>([]);
   let schedule = $state<any[]>([]);            // all schedule items, flat
@@ -72,7 +76,7 @@
 
   // Inline "log a dose" form, keyed by medication id.
   let openId = $state<number | null>(null);
-  let dosing = $state<Record<number, { amount: string; time: string }>>({});
+  let dosing = $state<Record<number, { amount: string; time: string; tabletCounts: Record<number, number> | null }>>({});
 
   // Add / edit medication forms.
   let showAddMed = $state(false);
@@ -96,6 +100,40 @@
   }
   function suppliesFor(medId: number): Supply[] {
     return supplies.filter((s) => s.medication_id === medId);
+  }
+  function getMed(medId: number): any | undefined {
+    return medications.find((m) => m.id === medId);
+  }
+  function medStrengths(medId: number): Supply[] {
+    return strengthSupplies(supplies, getMed(medId));
+  }
+  function stepTablet(
+    counts: Record<number, number>,
+    supplyId: number,
+    delta: number,
+    strengths: Supply[],
+    onTotal: (amt: string) => void,
+  ) {
+    const cur = Number(counts[supplyId] ?? 0);
+    const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
+    counts[supplyId] = next;
+    onTotal(String(tabletsTotalAmount(counts, strengths)));
+  }
+  function setTabletInput(
+    counts: Record<number, number>,
+    supplyId: number,
+    raw: string,
+    strengths: Supply[],
+    onTotal: (amt: string) => void,
+  ) {
+    const n = parseFloat(raw);
+    counts[supplyId] = Number.isFinite(n) && n > 0 ? n : 0;
+    onTotal(String(tabletsTotalAmount(counts, strengths)));
+  }
+  function openSupplyFor(medId: number) {
+    useBulkId = null;
+    openId = null;
+    supplyId = medId;
   }
   // The row's badges: one per supply ("8 mg · 23 days"), then any script reminders.
   function supplyBadges(med: any): { text: string; level: string; title: string }[] {
@@ -180,7 +218,14 @@
     const nowStr = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
     const amount = slot?.dose_amount ?? med.default_dose;
     const time = slot?.time_of_day ?? med.default_time ?? nowStr;
-    dosing[med.id] = { amount: amount != null ? String(amount) : '', time };
+    const strengths = strengthSupplies(supplies, med);
+    if (strengths.length > 1) {
+      const tabletCounts = defaultTabletSplit(amount, strengths);
+      const total = tabletsTotalAmount(tabletCounts, strengths);
+      dosing[med.id] = { amount: total > 0 ? String(total) : '', time, tabletCounts };
+    } else {
+      dosing[med.id] = { amount: amount != null ? String(amount) : '', time, tabletCounts: null };
+    }
   }
 
   function cancelDose() { openId = null; }
@@ -188,13 +233,23 @@
   async function saveDose(medId: number) {
     const d = dosing[medId];
     if (!d) return;
+    const strengths = medStrengths(medId);
+    const hasTablets = d.tabletCounts != null && strengths.length > 1;
+    const amount = hasTablets
+      ? tabletsTotalAmount(d.tabletCounts!, strengths)
+      : (d.amount ? parseFloat(d.amount) : null);
+    if (hasTablets && !(amount && amount > 0)) {
+      showToast('Pick at least one tablet to log', 'error');
+      return;
+    }
     await invoke('upsert_dose', {
       dose: {
         medication_id: medId,
         log_date: selectedDate,
         time_taken: d.time || null,
-        dose_amount: d.amount ? parseFloat(d.amount) : null,
+        dose_amount: amount,
         notes: null,
+        tablet_counts: hasTablets ? serializeTabletCounts(d.tabletCounts!) : null,
       },
     });
     openId = null;
@@ -390,23 +445,56 @@
   function startUseBulk(routine: string) {
     useBulkId = routine;
     useBulkTime = routine === 'Morning' ? dbMorningTime : dbEveningTime;
-    // Deep clone the slots in this routine so we can locally edit doses/checked state
-    useBulkSlots = schedule
-      .filter((s) => s.bulk_routine === routine)
-      .map((s) => ({ ...s, checked: true, logAmount: s.dose_amount ?? medications.find((m) => m.id === s.medication_id)?.default_dose ?? '' }));
+    // Combine multiple schedule slots for the same medication in one routine into a
+    // single dose (e.g. an 8 mg and 4 mg Candesartan button -> one 12 mg dose, instead
+    // of the second upsert overwriting the first at the same timestamp).
+    const grouped = new Map<number, { medication_id: number; amount: number | null }>();
+    for (const s of schedule.filter((x) => x.bulk_routine === routine)) {
+      const med = getMed(s.medication_id);
+      const amt = s.dose_amount ?? med?.default_dose ?? null;
+      const existing = grouped.get(s.medication_id);
+      if (existing) {
+        if (amt != null) existing.amount = (existing.amount ?? 0) + Number(amt);
+      } else {
+        grouped.set(s.medication_id, { medication_id: s.medication_id, amount: amt != null ? Number(amt) : null });
+      }
+    }
+    useBulkSlots = [...grouped.values()].map((g) => {
+      const strengths = medStrengths(g.medication_id);
+      if (strengths.length > 1) {
+        const tabletCounts = defaultTabletSplit(g.amount, strengths);
+        const total = tabletsTotalAmount(tabletCounts, strengths);
+        return { medication_id: g.medication_id, checked: true, logAmount: total > 0 ? String(total) : '', tabletCounts };
+      }
+      return { medication_id: g.medication_id, checked: true, logAmount: g.amount != null ? String(g.amount) : '', tabletCounts: null };
+    });
   }
 
   async function logBulk(routine: string) {
-    const toLog = useBulkSlots.filter(s => s.checked);
+    const toLog = useBulkSlots.filter((s) => {
+      if (!s.checked) return false;
+      if (s.tabletCounts) return tabletsTotalAmount(s.tabletCounts, medStrengths(s.medication_id)) > 0;
+      return true;
+    });
+    if (toLog.length === 0) {
+      showToast('No doses selected to log', 'error');
+      return;
+    }
     for (const slot of toLog) {
+      const strengths = medStrengths(slot.medication_id);
+      const hasTablets = slot.tabletCounts != null && strengths.length > 1;
+      const amount = hasTablets
+        ? tabletsTotalAmount(slot.tabletCounts, strengths)
+        : (slot.logAmount ? parseFloat(slot.logAmount) : null);
       await invoke('upsert_dose', {
         dose: {
           medication_id: slot.medication_id,
           log_date: selectedDate,
           time_taken: useBulkTime || null,
-          dose_amount: slot.logAmount ? parseFloat(slot.logAmount) : null,
+          dose_amount: amount,
           notes: null,
-        }
+          tablet_counts: hasTablets ? serializeTabletCounts(slot.tabletCounts) : null,
+        },
       });
     }
     useBulkId = null;
@@ -415,7 +503,7 @@
       invoke<any[]>('get_all_doses'),
     ]);
     loadSupplies();
-    showToast(`${toLog.length} doses logged`);
+    showToast(`${toLog.length} ${toLog.length === 1 ? 'dose' : 'doses'} logged`);
   }
 
   function getMedName(medId: number): string {
@@ -550,114 +638,106 @@
   {#if openMenuId !== null}
     <button class="menu-backdrop" onclick={() => openMenuId = null} aria-label="Close menu" tabindex="-1"></button>
   {/if}
-  <div class="med-layout">
+{#snippet tabletPicker(medId: number, counts: Record<number, number>, onTotal: (amt: string) => void)}
+  {@const strengths = medStrengths(medId)}
+  {@const unit = getMedUnit(medId)}
+  {@const total = tabletsTotalAmount(counts, strengths)}
+  <div class="tablet-picker">
+    {#each strengths as s, i (s.id)}
+      {#if i > 0}<span class="tab-plus">+</span>{/if}
+      <div class="tab-stepper" title={supplyName(s, getMed(medId))}>
+        <button type="button" class="tab-step" onclick={() => stepTablet(counts, s.id, -1, strengths, onTotal)} aria-label="Fewer {s.strength}{unit} tablets">−</button>
+        <input
+          class="tab-count"
+          inputmode="decimal"
+          value={counts[s.id] ?? 0}
+          onchange={(e) => setTabletInput(counts, s.id, e.currentTarget.value, strengths, onTotal)}
+          aria-label="{s.strength}{unit} tablet count"
+        />
+        <button type="button" class="tab-step" onclick={() => stepTablet(counts, s.id, 1, strengths, onTotal)} aria-label="More {s.strength}{unit} tablets">+</button>
+        <span class="tab-str">× {s.strength}{unit}</span>
+      </div>
+    {/each}
+    <span class="tab-eq">= <strong>{total}</strong> {unit}</span>
+  </div>
+{/snippet}
+
+{#snippet bulkRoutinePanel(routine: 'Morning' | 'Evening')}
+  <div class="med-row">
+    <div class="med-info"><span class="med-name" style="background:var(--inset);">{routine}</span></div>
+    <div class="dose-buttons">
+      <button class="slot-btn" onclick={() => startUseBulk(routine)}>Log {routine} Doses</button>
+    </div>
+    <div class="med-menu">
+      <button class="icon-btn menu-trigger" onclick={() => startEditBulk(routine)} aria-label="Edit routine">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      </button>
+    </div>
+  </div>
+  {#if editBulkId === routine}
+    <div class="schedule-edit">
+      <div class="schedule-header" style="display:flex; justify-content:space-between; align-items:center;">
+        <span>Configure {routine} Routine</span>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="dose-label" style="text-transform:none;">Default time</span>
+          <input type="time" bind:value={editBulkTime} class="edit-sm wide" />
+        </div>
+      </div>
+      <div class="routine-hint">Two buttons for the same medication combine into one dose. Meds with multiple tablet strengths in Supply &amp; scripts let you pick each tablet when logging.</div>
+      {#each schedule as slot}
+        <div class="schedule-slot-row">
+          <input type="checkbox" checked={slot.bulk_routine === routine} onchange={(e) => toggleSlotRoutine(slot, routine, e.currentTarget.checked)} style="margin-right:8px;" />
+          <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
+          <span style="font-size:12px; color:var(--ts);">{slot.label ?? 'Dose'}{slot.dose_amount != null ? ` ${slot.dose_amount}${getMedUnit(slot.medication_id)}` : ''}</span>
+        </div>
+      {/each}
+      <div class="schedule-actions">
+        <button class="dose-save" onclick={() => saveEditBulk(routine)}>Save Configuration</button>
+        <button class="dose-cancel" onclick={() => editBulkId = null}>Cancel</button>
+      </div>
+    </div>
+  {/if}
+  {#if useBulkId === routine}
+    <div class="dose-inline">
+      <span class="dose-label">Logging {routine} Doses</span>
+      {#each useBulkSlots as slot}
+        {@const strengths = medStrengths(slot.medication_id)}
+        {@const hint = !slot.tabletCounts ? fractionalSingleHint(parseFloat(slot.logAmount), strengths, getMed(slot.medication_id)) : null}
+        <div class="bulk-dose-item">
+          <div class="schedule-slot-row" style="width:100%;">
+            <input type="checkbox" bind:checked={slot.checked} style="margin-right:8px;" />
+            <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
+            {#if slot.tabletCounts && strengths.length > 1}
+              <div style="margin-left:auto;">
+                {@render tabletPicker(slot.medication_id, slot.tabletCounts, (amt) => { slot.logAmount = amt; })}
+              </div>
+            {:else}
+              <input bind:value={slot.logAmount} class="dose-input" style="margin-left:auto;" />
+              <span class="dose-unit">{getMedUnit(slot.medication_id)}</span>
+            {/if}
+          </div>
+          {#if hint}
+            <div class="split-hint">
+              Counts as {hint} — <button type="button" class="inline-link" onclick={() => openSupplyFor(slot.medication_id)}>add another tablet strength in Supply &amp; scripts</button> to combine tablets.
+            </div>
+          {/if}
+        </div>
+      {/each}
+      <div class="schedule-slot-row" style="width:100%; border-top:1px solid var(--border); padding-top:12px; margin-top:8px;">
+        <span class="dose-label">Time</span>
+        <input type="time" bind:value={useBulkTime} class="dose-input wide" />
+        <button class="dose-save" style="margin-left:auto;" onclick={() => logBulk(routine)}>Add these medications</button>
+        <button class="dose-cancel" onclick={() => useBulkId = null}>Cancel</button>
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
+<div class="med-layout">
     <div class="med-list-card">
       <div class="section-divider">Typical doses - quick add</div>
-      <div class="med-row">
-        <div class="med-info"><span class="med-name" style="background:var(--inset);">Morning</span></div>
-        <div class="dose-buttons">
-          <button class="slot-btn" onclick={() => startUseBulk('Morning')}>Log Morning Doses</button>
-        </div>
-        <div class="med-menu">
-          <button class="icon-btn menu-trigger" onclick={() => startEditBulk('Morning')} aria-label="Edit routine">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          </button>
-        </div>
-      </div>
-      {#if editBulkId === 'Morning'}
-        <div class="schedule-edit">
-          <div class="schedule-header" style="display:flex; justify-content:space-between; align-items:center;">
-            <span>Configure Morning Routine</span>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span class="dose-label" style="text-transform:none;">Default time</span>
-              <input type="time" bind:value={editBulkTime} class="edit-sm wide" />
-            </div>
-          </div>
-          {#each schedule as slot}
-            <div class="schedule-slot-row">
-              <input type="checkbox" checked={slot.bulk_routine === 'Morning'} onchange={(e) => toggleSlotRoutine(slot, 'Morning', e.currentTarget.checked)} style="margin-right:8px;" />
-              <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
-              <span style="font-size:12px; color:var(--ts);">{slot.label ?? 'Dose'}{slot.dose_amount != null ? ` ${slot.dose_amount}${getMedUnit(slot.medication_id)}` : ''}</span>
-            </div>
-          {/each}
-          <div class="schedule-actions">
-            <button class="dose-save" onclick={() => saveEditBulk('Morning')}>Save Configuration</button>
-            <button class="dose-cancel" onclick={() => editBulkId = null}>Cancel</button>
-          </div>
-        </div>
-      {/if}
-      {#if useBulkId === 'Morning'}
-        <div class="dose-inline">
-          <span class="dose-label">Logging Morning Doses</span>
-          {#each useBulkSlots as slot}
-            <div class="schedule-slot-row" style="width:100%;">
-              <input type="checkbox" bind:checked={slot.checked} style="margin-right:8px;" />
-              <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
-              <input bind:value={slot.logAmount} class="dose-input" style="margin-left:auto;" />
-              <span class="dose-unit">{getMedUnit(slot.medication_id)}</span>
-            </div>
-          {/each}
-          <div class="schedule-slot-row" style="width:100%; border-top:1px solid var(--border); padding-top:12px; margin-top:8px;">
-            <span class="dose-label">Time</span>
-            <input type="time" bind:value={useBulkTime} class="dose-input wide" />
-            <button class="dose-save" style="margin-left:auto;" onclick={() => logBulk('Morning')}>Add these medications</button>
-            <button class="dose-cancel" onclick={() => useBulkId = null}>Cancel</button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="med-row">
-        <div class="med-info"><span class="med-name" style="background:var(--inset);">Evening</span></div>
-        <div class="dose-buttons">
-          <button class="slot-btn" onclick={() => startUseBulk('Evening')}>Log Evening Doses</button>
-        </div>
-        <div class="med-menu">
-          <button class="icon-btn menu-trigger" onclick={() => startEditBulk('Evening')} aria-label="Edit routine">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          </button>
-        </div>
-      </div>
-      {#if editBulkId === 'Evening'}
-        <div class="schedule-edit">
-          <div class="schedule-header" style="display:flex; justify-content:space-between; align-items:center;">
-            <span>Configure Evening Routine</span>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span class="dose-label" style="text-transform:none;">Default time</span>
-              <input type="time" bind:value={editBulkTime} class="edit-sm wide" />
-            </div>
-          </div>
-          {#each schedule as slot}
-            <div class="schedule-slot-row">
-              <input type="checkbox" checked={slot.bulk_routine === 'Evening'} onchange={(e) => toggleSlotRoutine(slot, 'Evening', e.currentTarget.checked)} style="margin-right:8px;" />
-              <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
-              <span style="font-size:12px; color:var(--ts);">{slot.label ?? 'Dose'}{slot.dose_amount != null ? ` ${slot.dose_amount}${getMedUnit(slot.medication_id)}` : ''}</span>
-            </div>
-          {/each}
-          <div class="schedule-actions">
-            <button class="dose-save" onclick={() => saveEditBulk('Evening')}>Save Configuration</button>
-            <button class="dose-cancel" onclick={() => editBulkId = null}>Cancel</button>
-          </div>
-        </div>
-      {/if}
-      {#if useBulkId === 'Evening'}
-        <div class="dose-inline">
-          <span class="dose-label">Logging Evening Doses</span>
-          {#each useBulkSlots as slot}
-            <div class="schedule-slot-row" style="width:100%;">
-              <input type="checkbox" bind:checked={slot.checked} style="margin-right:8px;" />
-              <span style="font-size:13px; font-weight:600; color:var(--tp); min-width:120px;">{getMedName(slot.medication_id)}</span>
-              <input bind:value={slot.logAmount} class="dose-input" style="margin-left:auto;" />
-              <span class="dose-unit">{getMedUnit(slot.medication_id)}</span>
-            </div>
-          {/each}
-          <div class="schedule-slot-row" style="width:100%; border-top:1px solid var(--border); padding-top:12px; margin-top:8px;">
-            <span class="dose-label">Time</span>
-            <input type="time" bind:value={useBulkTime} class="dose-input wide" />
-            <button class="dose-save" style="margin-left:auto;" onclick={() => logBulk('Evening')}>Add these medications</button>
-            <button class="dose-cancel" onclick={() => useBulkId = null}>Cancel</button>
-          </div>
-        </div>
-      {/if}
+      {@render bulkRoutinePanel('Morning')}
+      {@render bulkRoutinePanel('Evening')}
 
       {#each [{ label: 'Regular', meds: regularMeds }, { label: 'Occasional', meds: occasionalMeds }, { label: 'Ceased', meds: ceasedMeds }] as section}
         {#if section.label !== 'Ceased' || section.meds.length > 0}
@@ -747,14 +827,26 @@
               {/if}
             </div>
             {#if openId === med.id}
+              {@const strengths = medStrengths(med.id)}
+              {@const hint = !dosing[med.id].tabletCounts ? fractionalSingleHint(parseFloat(dosing[med.id].amount), strengths, med) : null}
               <div class="dose-inline">
-                <span class="dose-label">Amount</span>
-                <input bind:value={dosing[med.id].amount} class="dose-input" />
-                <span class="dose-unit">{med.dose_unit || 'mg'}</span>
+                {#if dosing[med.id].tabletCounts && strengths.length > 1}
+                  <span class="dose-label">Tablets</span>
+                  {@render tabletPicker(med.id, dosing[med.id].tabletCounts!, (amt) => { dosing[med.id].amount = amt; })}
+                {:else}
+                  <span class="dose-label">Amount</span>
+                  <input bind:value={dosing[med.id].amount} class="dose-input" />
+                  <span class="dose-unit">{med.dose_unit || 'mg'}</span>
+                {/if}
                 <span class="dose-label" style="margin-left:6px;">at</span>
                 <input type="time" bind:value={dosing[med.id].time} class="dose-input wide" />
                 <button class="dose-save" onclick={() => saveDose(med.id)}>Log dose</button>
                 <button class="dose-cancel" onclick={cancelDose}>Cancel</button>
+                {#if hint}
+                  <div class="split-hint" style="width:100%;">
+                    Counts as {hint} — <button type="button" class="inline-link" onclick={() => openSupplyFor(med.id)}>add another tablet strength in Supply &amp; scripts</button> to combine tablets.
+                  </div>
+                {/if}
               </div>
             {/if}
             {#if supplyId === med.id}
@@ -825,9 +917,14 @@
           <p class="empty-doses">No doses logged</p>
         {:else}
           {#each todayDoses as dose}
+            {@const breakdown = formatTabletBreakdown(dose.tablet_counts, supplies, getMed(dose.medication_id))}
             <div class="dose-row" style="background:var({medColor(dose.medication_id)}-soft);">
               <span class="dose-time">{dose.time_taken ?? '--:--'}</span>
-              <div class="dose-med-name">{getMedName(dose.medication_id)} <span class="dose-amount">{dose.dose_amount != null ? `${dose.dose_amount} ${getMedUnit(dose.medication_id)}` : ''}</span></div>
+              <div class="dose-med-name">
+                {getMedName(dose.medication_id)}
+                <span class="dose-amount">{dose.dose_amount != null ? `${dose.dose_amount} ${getMedUnit(dose.medication_id)}` : ''}</span>
+                {#if breakdown}<span class="dose-tablets">({breakdown})</span>{/if}
+              </div>
               <button class="dose-delete" onclick={() => deleteDose(dose.medication_id, dose.time_taken)} aria-label="Delete dose">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
               </button>
@@ -866,9 +963,10 @@
                     </button>
                     {#if openDays[day.date]}
                       {#each day.doses as dose}
+                        {@const breakdown = formatTabletBreakdown(dose.tablet_counts, supplies, getMed(dose.medication_id))}
                         <div class="tree-dose" style="background:var({medColor(dose.medication_id)}-soft);">
                           <span class="dose-time">{dose.time_taken ?? '--:--'}</span>
-                          <span class="tree-dose-name">{getMedName(dose.medication_id)} <span class="dose-amount">{dose.dose_amount != null ? `${dose.dose_amount} ${getMedUnit(dose.medication_id)}` : ''}</span></span>
+                          <span class="tree-dose-name">{getMedName(dose.medication_id)} <span class="dose-amount">{dose.dose_amount != null ? `${dose.dose_amount} ${getMedUnit(dose.medication_id)}` : ''}</span>{#if breakdown} <span class="dose-tablets">({breakdown})</span>{/if}</span>
                         </div>
                       {/each}
                     {/if}
@@ -1003,6 +1101,21 @@
   .dose-unit { font-size:12px; color:var(--tm); }
   .dose-save { background:var(--accent);color:#fff;border:none;border-radius:999px;padding:8px 15px;font-size:12px;font-weight:700;cursor:pointer; }
   .dose-cancel { background:transparent;border:none;color:var(--ts);font-size:12px;font-weight:600;cursor:pointer; }
+  .bulk-dose-item { width:100%; display:flex; flex-direction:column; gap:4px; }
+  .tablet-picker { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .tab-stepper { display:inline-flex; align-items:center; gap:3px; background:var(--card); border:1px solid var(--border); border-radius:9px; padding:2px 7px 2px 3px; }
+  .tab-step { width:22px; height:22px; border:none; border-radius:6px; background:var(--inset); color:var(--tp); font-size:13px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; }
+  .tab-step:hover { background:var(--accent-soft); color:var(--accent-fg); }
+  .tab-count { width:34px; border:none; background:transparent; color:var(--tp); font-size:12.5px; font-weight:700; text-align:center; font-variant-numeric:tabular-nums; padding:2px 0; }
+  .tab-count:focus { outline:none; }
+  .tab-str { font-size:11.5px; color:var(--ts); font-weight:600; white-space:nowrap; margin-left:2px; }
+  .tab-plus { font-size:12px; font-weight:700; color:var(--tm); }
+  .tab-eq { font-size:12px; color:var(--ts); font-variant-numeric:tabular-nums; white-space:nowrap; margin-left:2px; }
+  .tab-eq strong { color:var(--tp); }
+  .routine-hint { font-size:11.5px; color:var(--tm); line-height:1.45; }
+  .split-hint { font-size:11.5px; color:var(--amber-fg); padding-left:26px; line-height:1.45; }
+  .inline-link { background:none; border:none; padding:0; color:var(--accent-fg); font-size:inherit; font-weight:700; text-decoration:underline; cursor:pointer; font-family:inherit; }
+  .dose-tablets { font-size:11px; color:var(--ts); font-variant-numeric:tabular-nums; }
 
   .schedule-edit { display:flex; flex-direction:column; gap:10px; padding:12px 18px; border-top:1px solid var(--border); background:var(--inset); }
   .schedule-header { font-size:12px; font-weight:700; color:var(--ts); text-transform:uppercase; letter-spacing:0.05em; }

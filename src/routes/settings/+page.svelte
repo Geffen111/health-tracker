@@ -16,7 +16,7 @@
     { key: 'pacing', label: 'Pacing', about: 'Activity load over time, beside your fatigue' },
     { key: 'cardio', label: 'Blood pressure & heart rate', about: 'Readings from a cuff or monitor' },
     { key: 'medication', label: 'Medication', about: 'Doses, schedules and changes' },
-    { key: 'food', label: 'Food & drink', about: 'What you had each day, beside how you felt' },
+    { key: 'food', label: 'Food & drink', about: 'What you had each day, beside how you felt (switching off also hides food charts on Pacing and omits food from weekly summaries)' },
     { key: 'work', label: 'Work', about: 'Hours worked' },
   ];
   // What each AI feature sends, so the choice is an informed one.
@@ -50,13 +50,11 @@
   let visionModel = $state('google/gemini-3.8-flash');
   let savingVision = $state(false);
 
-  // App preferences (work defaults + activity defaults).
+  // App preferences (work defaults).
   const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   let workHours = $state(7.5);
   let workDays = $state<number[]>([1, 2, 3, 4, 5]);
   let activityDefaults = $state<string[]>(['Phone', 'Walking']);
-  let activityTypeNames = $state<string[]>([]);
-  let addDefault = $state('');
 
   let showImport = $state(false);
   let importPath = $state('');
@@ -114,8 +112,6 @@
         if (Array.isArray(p.work_days) && p.work_days.length) workDays = p.work_days;
         if (Array.isArray(p.activity_defaults)) activityDefaults = p.activity_defaults;
       }
-      const types: any[] = await invoke('list_activity_types', { categoryId: null });
-      activityTypeNames = types.map((t) => t.name);
     } catch {}
   });
 
@@ -131,20 +127,6 @@
 
   function toggleWorkDay(i: number) {
     workDays = workDays.includes(i) ? workDays.filter((d) => d !== i) : [...workDays, i].sort();
-    savePrefs();
-  }
-
-  function addActivityDefault() {
-    const name = addDefault.trim();
-    if (name && !activityDefaults.includes(name)) {
-      activityDefaults = [...activityDefaults, name];
-      savePrefs();
-    }
-    addDefault = '';
-  }
-
-  function removeActivityDefault(name: string) {
-    activityDefaults = activityDefaults.filter((n) => n !== name);
     savePrefs();
   }
 
@@ -409,28 +391,6 @@
     </div>
   </div>
 
-  <div class="card">
-    <div>
-      <div class="card-heading">Activity defaults</div>
-      <div class="card-subtitle">Always shown on the Activity page ready for a time. Add the ones you log most days.</div>
-    </div>
-    <div class="def-chips">
-      {#each activityDefaults as name}
-        <span class="def-chip">{name}<button class="chip-x" onclick={() => removeActivityDefault(name)} aria-label="Remove">×</button></span>
-      {/each}
-      {#if activityDefaults.length === 0}
-        <span class="field-hint">None — add one below.</span>
-      {/if}
-    </div>
-    <div class="key-row">
-      <input list="act-type-options" bind:value={addDefault} placeholder="e.g. Walking" class="mono-input" />
-      <datalist id="act-type-options">
-        {#each activityTypeNames as n}<option value={n}></option>{/each}
-      </datalist>
-      <button class="key-save-btn" onclick={addActivityDefault} disabled={!addDefault.trim()}>Add</button>
-    </div>
-  </div>
-
   <div class="card row-card">
     <div>
       <div class="card-heading">Appearance</div>
@@ -638,7 +598,7 @@ type: pathology_result
         {#each AI_FEATURES as a (a.key)}
           <div class="toggle-card-row">
             <div>
-              <div class="toggle-label">{a.label}{#if a.key === 'ai_records' && !features.vault}<span class="needs"> · needs a health records folder</span>{/if}</div>
+              <div class="toggle-label">{a.label}{#if a.key === 'ai_records' && !features.vault}<span class="needs"> · needs a health records folder</span>{:else if (a.key === 'ai_food_photo' || a.key === 'ai_food_tags') && !features.food}<span class="needs"> · needs Food &amp; drink</span>{/if}</div>
               <div class="toggle-sub">{a.about}</div>
             </div>
             {@render toggle(features[a.key], () => setFeatures({ [a.key]: !features[a.key] }), a.label)}
@@ -726,9 +686,6 @@ type: pathology_result
   .day-toggle-row { display:flex; gap:6px; flex-wrap:wrap; }
   .day-toggle { width:42px; padding:9px 0; border:1px solid var(--border); background:var(--inset); color:var(--ts); border-radius:11px; font-size:12px; font-weight:700; cursor:pointer; font-family:inherit; }
   .day-toggle.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-  .def-chips { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  .def-chip { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--accent-fg); background:var(--accent-soft); border:1px solid var(--border); padding:6px 12px; border-radius:999px; }
-  .chip-x { border:none; background:transparent; color:var(--tm); cursor:pointer; font-size:15px; line-height:1; padding:0; }
   .sync-actions { display:flex; gap:10px; }
   .sync-full-btn { background:var(--card); color:var(--tp); border:1px solid var(--border); border-radius:999px; padding:11px 18px; font-size:13px; font-weight:700; cursor:pointer; }
   .sync-full-btn:disabled, .run-import-btn:disabled { opacity:.6; cursor:not-allowed; }

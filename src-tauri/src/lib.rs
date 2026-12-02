@@ -115,6 +115,8 @@ pub fn run() {
             commands::activity::add_activity_entry,
             commands::activity::set_activity_duration,
             commands::activity::delete_activity_entry,
+            commands::activity::get_activity_slots_for_date,
+            commands::activity::set_activity_slot,
             commands::activity::list_activity_types_with_usage,
             commands::activity::create_activity_category,
             commands::activity::update_activity_category,

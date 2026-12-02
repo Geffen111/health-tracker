@@ -132,6 +132,10 @@ pub struct MedicationDose {
     pub time_taken: Option<String>,
     pub dose_amount: Option<f64>,
     pub notes: Option<String>,
+    /// Optional JSON map `{"<supply_id>": tablets}` of the exact tablets chosen for this
+    /// dose (migration 20240706). NULL falls back to splitting `dose_amount` largest-first.
+    #[serde(default)]
+    pub tablet_counts: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]
@@ -208,6 +212,14 @@ pub struct ActivityEntry {
     pub duration_hours: f64,
     pub energy_cost: Option<String>,
     pub notes: Option<String>,
+}
+
+/// One 30-minute slot on the Activity schedule (slot_index 0..47 = 00:00..23:30).
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct ActivitySlot {
+    pub log_date: String,
+    pub slot_index: i64,
+    pub activity_type_id: i64,
 }
 
 // The PEM risk model's types (PemCalibration, PemPrediction) were removed with the

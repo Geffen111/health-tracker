@@ -253,30 +253,32 @@ pub fn narrative(m: &WeekMetrics) -> Narrative {
     {
         let f = &m.food;
         let mut p = Vec::new();
-        if !f.top_items.is_empty() {
-            let top: Vec<String> = f.top_items.iter().take(6).map(|(n, k)| format!("{} ({}×)", n, k)).collect();
-            p.push(format!("Most often had: {}.", top.join(", ")));
-        }
-        if !f.flag_days.is_empty() {
-            // Flags present on every food day read better as one group.
-            let all = c.food_days.max(1);
-            let every: Vec<String> = f.flag_days.iter().filter(|(_, d)| *d >= all).map(|(n, _)| n.clone()).collect();
-            let some: Vec<String> = f.flag_days.iter().filter(|(_, d)| *d < all).map(|(n, d)| format!("{} on {}", n, d)).collect();
-            let mut parts = Vec::new();
-            if !every.is_empty() {
-                parts.push(format!("every day: {}", every.join(", ")));
+        if !m.food_omitted {
+            if !f.top_items.is_empty() {
+                let top: Vec<String> = f.top_items.iter().take(6).map(|(n, k)| format!("{} ({}×)", n, k)).collect();
+                p.push(format!("Most often had: {}.", top.join(", ")));
             }
-            if !some.is_empty() {
-                parts.push(format!("{} of {} days", some.join(", "), all));
+            if !f.flag_days.is_empty() {
+                // Flags present on every food day read better as one group.
+                let all = c.food_days.max(1);
+                let every: Vec<String> = f.flag_days.iter().filter(|(_, d)| *d >= all).map(|(n, _)| n.clone()).collect();
+                let some: Vec<String> = f.flag_days.iter().filter(|(_, d)| *d < all).map(|(n, d)| format!("{} on {}", n, d)).collect();
+                let mut parts = Vec::new();
+                if !every.is_empty() {
+                    parts.push(format!("every day: {}", every.join(", ")));
+                }
+                if !some.is_empty() {
+                    parts.push(format!("{} of {} days", some.join(", "), all));
+                }
+                p.push(format!("By flag — {}.", parts.join("; ")));
             }
-            p.push(format!("By flag — {}.", parts.join("; ")));
-        }
-        if !f.new_items.is_empty() {
-            p.push(format!("New this week: {}.", some_of(&f.new_items, 8)));
-        }
-        if !f.worst_day_items.is_empty() {
-            if let Some(w) = &m.worst_day {
-                p.push(format!("On the hardest day ({}): {}.", day(&w.date), some_of(&f.worst_day_items, 8)));
+            if !f.new_items.is_empty() {
+                p.push(format!("New this week: {}.", some_of(&f.new_items, 8)));
+            }
+            if !f.worst_day_items.is_empty() {
+                if let Some(w) = &m.worst_day {
+                    p.push(format!("On the hardest day ({}): {}.", day(&w.date), some_of(&f.worst_day_items, 8)));
+                }
             }
         }
         if !m.exposures.is_empty() {
@@ -296,7 +298,8 @@ pub fn narrative(m: &WeekMetrics) -> Narrative {
                 .collect();
             p.push(format!("Exposures noted: {}.", some_of(&list, 6)));
         }
-        sections.push(section("Food & exposures", "🍽️", "neutral".into(), p));
+        let (title, icon) = if m.food_omitted { ("Exposures", "🌿") } else { ("Food & exposures", "🍽️") };
+        sections.push(section(title, icon, "neutral".into(), p));
     }
 
     // ── Medication ──
@@ -449,5 +452,20 @@ mod tests {
         let n = narrative(&m);
         assert_eq!(n.headline, "3 days logged this week, without a fatigue rating.");
         assert!(n.overview.contains("partial picture"));
+    }
+
+    #[test]
+    fn omits_food_section_content_when_food_is_omitted() {
+        let mut m = WeekMetrics {
+            food_omitted: true,
+            exposures: vec!["2026-10-06: Dust".into()],
+            ..Default::default()
+        };
+        m.food.top_items = vec![("Toast".into(), 4)];
+        let n = narrative(&m);
+        let sec = n.sections.iter().find(|s| s.title == "Exposures").unwrap();
+        assert!(sec.points.iter().all(|p| !p.contains("Toast")));
+        assert!(sec.points.iter().any(|p| p.contains("Dust")));
+        assert!(n.sections.iter().all(|s| s.title != "Food & exposures"));
     }
 }
