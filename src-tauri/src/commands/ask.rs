@@ -52,6 +52,8 @@ activity_log(id, log_date, activity_type_id, duration_hours REAL, energy_cost, n
     prediction: PEM = post-exertional malaise, but this log holds only what was observed.
 activity_slots(log_date, slot_index INTEGER 0..47, activity_type_id)
   - optional 30-minute time-of-day blocks (slot_index 0 = 00:00-00:30, 12 = 06:00-06:30, ..., 47 = 23:30-24:00). Their totals are already rolled up into activity_log (0.5 h per slot), so use activity_log for daily hours/load and activity_slots only for time-of-day questions.
+activity_fatigue_ratings(log_date, slot_index INTEGER 0..47, rating REAL)
+  - optional intraday fatigue ratings (0.0-10.0) anchored to a 30-minute time slot on the Activity page (distinct from daily_logs.fatigue_rating).
 
 foods(id, name, kind 'food'|'drink', regular INTEGER, active INTEGER, category_id -> food_categories.id, tag_source 'ai'|'user'|NULL)
 food_categories(id, name)   -- one per item, e.g. 'Dairy', 'Fruit'

@@ -1,4 +1,4 @@
-use crate::models::{ActivityCategory, ActivityType, ActivityEntry, ActivitySlot};
+use crate::models::{ActivityCategory, ActivityEntry, ActivityFatigueRating, ActivitySlot, ActivityType};
 use sqlx::SqlitePool;
 use tauri::State;
 
@@ -215,6 +215,72 @@ pub async fn set_activity_slot(
     activity_type_id: Option<i64>,
 ) -> Result<Vec<ActivityEntry>, String> {
     write_activity_slot(&pool, &log_date, slot_index, activity_type_id).await
+}
+
+// ── Intraday fatigue ratings (anchored to a 30-minute slot) ──
+
+#[tauri::command]
+pub async fn get_activity_fatigue_for_date(
+    pool: State<'_, SqlitePool>,
+    date: String,
+) -> Result<Vec<ActivityFatigueRating>, String> {
+    sqlx::query_as::<_, ActivityFatigueRating>(
+        "SELECT log_date, slot_index, CAST(rating AS REAL) AS rating
+         FROM activity_fatigue_ratings WHERE log_date = ? ORDER BY slot_index",
+    )
+    .bind(&date)
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn write_activity_fatigue(
+    pool: &SqlitePool,
+    log_date: &str,
+    slot_index: i64,
+    rating: Option<f64>,
+) -> Result<(), String> {
+    if !(0..48).contains(&slot_index) {
+        return Err(format!("Invalid slot_index: {} (expected 0..47).", slot_index));
+    }
+    match rating {
+        Some(r) => {
+            if !r.is_finite() || !(0.0..=10.0).contains(&r) {
+                return Err("Fatigue rating must be between 0.0 and 10.0.".into());
+            }
+            let rounded = (r * 10.0).round() / 10.0;
+            sqlx::query(
+                "INSERT INTO activity_fatigue_ratings (log_date, slot_index, rating)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(log_date, slot_index) DO UPDATE SET rating = excluded.rating",
+            )
+            .bind(log_date)
+            .bind(slot_index)
+            .bind(rounded)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            sqlx::query("DELETE FROM activity_fatigue_ratings WHERE log_date = ? AND slot_index = ?")
+                .bind(log_date)
+                .bind(slot_index)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_activity_fatigue_rating(
+    pool: State<'_, SqlitePool>,
+    log_date: String,
+    slot_index: i64,
+    rating: Option<f64>,
+) -> Result<(), String> {
+    write_activity_fatigue(&pool, &log_date, slot_index, rating).await
 }
 // ── Category & activity-type management ──
 //
@@ -464,5 +530,27 @@ mod tests {
         let pool = pool().await;
         assert!(write_activity_slot(&pool, "2026-10-02", -1, None).await.is_err());
         assert!(write_activity_slot(&pool, "2026-10-02", 48, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn saves_updates_and_deletes_intraday_fatigue_ratings() {
+        let pool = pool().await;
+        write_activity_fatigue(&pool, "2026-10-02", 18, Some(6.5)).await.unwrap();
+        write_activity_fatigue(&pool, "2026-10-02", 28, Some(8.24)).await.unwrap();
+        assert!(write_activity_fatigue(&pool, "2026-10-02", 18, Some(10.5)).await.is_err());
+        assert!(write_activity_fatigue(&pool, "2026-10-02", 18, Some(-0.1)).await.is_err());
+
+        let rows: Vec<ActivityFatigueRating> = sqlx::query_as(
+            "SELECT log_date, slot_index, CAST(rating AS REAL) AS rating FROM activity_fatigue_ratings ORDER BY slot_index",
+        )
+        .fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!((rows[0].rating - 6.5).abs() < 1e-9);
+        assert!((rows[1].rating - 8.2).abs() < 1e-9);
+
+        write_activity_fatigue(&pool, "2026-10-02", 18, None).await.unwrap();
+        let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_fatigue_ratings")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining.0, 1);
     }
 }

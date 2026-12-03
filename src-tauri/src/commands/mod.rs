@@ -2,6 +2,7 @@ pub mod daily_log;
 pub mod medications;
 pub mod blood_pressure;
 pub mod activity;
+pub mod activity_xlsx;
 pub mod pacing;
 pub mod dashboard;
 pub mod monthly_activity;

@@ -1,0 +1,603 @@
+//! Export a date range of the 30-minute Activity schedule to a colour-coded `.xlsx`
+//! workbook, one day per column, retaining Low / Medium / High energy-cost row colours
+//! (with the Sleep category left white) and inserted Fatigue Rating rows.
+//!
+//! Built directly as a standard OpenXML ZIP archive (PKZIP 2.0 Stored) so no extra
+//! Cargo dependencies are required, and verified in unit tests by reading the generated
+//! workbook back through `calamine`.
+
+use crate::db::get_data_dir;
+use chrono::{Duration, NaiveDate};
+use sqlx::SqlitePool;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use tauri::State;
+
+const MAX_EXPORT_DAYS: i64 = 366;
+
+#[derive(Clone)]
+struct SlotCell {
+    name: String,
+    style: u8,
+    load: f64,
+}
+
+#[derive(sqlx::FromRow)]
+struct RangeSlotRow {
+    log_date: String,
+    slot_index: i64,
+    activity_name: String,
+    category_name: String,
+    energy_cost: Option<String>,
+    energy_weight: Option<f64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct RangeFatigueRow {
+    log_date: String,
+    slot_index: i64,
+    rating: f64,
+}
+
+// Style indices matching `styles_xml()` below.
+const ST_HEADER: u8 = 1;
+const ST_TIME_HOUR: u8 = 2;
+const ST_TIME_HALF: u8 = 3;
+const ST_LOW: u8 = 4;
+const ST_MED: u8 = 5;
+const ST_HIGH: u8 = 6;
+const ST_SLEEP: u8 = 7;
+const ST_EMPTY: u8 = 8;
+const ST_FATIGUE_LABEL: u8 = 9;
+const ST_FATIGUE_VAL: u8 = 10;
+const ST_SUM_LABEL: u8 = 11;
+const ST_SUM_VAL: u8 = 12;
+const ST_KEY_LABEL: u8 = 13;
+
+fn slot_time_label(slot_index: i64) -> String {
+    let h24 = slot_index / 2;
+    let mins = if slot_index % 2 == 0 { "00" } else { "30" };
+    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
+    format!("{}:{} {}", h12, mins, ampm)
+}
+
+fn col_letter(mut col_zero_based: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (col_zero_based % 26) as u8) as char);
+        if col_zero_based < 26 {
+            break;
+        }
+        col_zero_based = col_zero_based / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\t' && c != '\n' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn energy_style(category_name: &str, energy_cost: Option<&str>) -> u8 {
+    if category_name.to_lowercase().contains("sleep") {
+        return ST_SLEEP;
+    }
+    match energy_cost.unwrap_or("Medium") {
+        "Low" => ST_LOW,
+        "High" => ST_HIGH,
+        _ => ST_MED,
+    }
+}
+
+fn energy_factor(energy_cost: Option<&str>) -> f64 {
+    match energy_cost.unwrap_or("Medium") {
+        "Low" => 0.7,
+        "High" => 2.0,
+        _ => 1.0,
+    }
+}
+
+fn cell_str(col: usize, row: usize, style: u8, text: &str) -> String {
+    format!(
+        r#"<c r="{}{}" s="{}" t="inlineStr"><is><t>{}</t></is></c>"#,
+        col_letter(col),
+        row,
+        style,
+        xml_escape(text)
+    )
+}
+
+fn cell_num(col: usize, row: usize, style: u8, value: f64) -> String {
+    format!(r#"<c r="{}{}" s="{}"><v>{:.4}</v></c>"#, col_letter(col), row, style, value)
+}
+
+fn cell_blank(col: usize, row: usize, style: u8) -> String {
+    format!(r#"<c r="{}{}" s="{}"/>"#, col_letter(col), row, style)
+}
+
+fn styles_xml() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="0.0"/>
+  </numFmts>
+  <fonts count="5">
+    <font><sz val="11"/><color rgb="FF25332F"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FF25332F"/><name val="Calibri"/></font>
+    <font><sz val="10"/><color rgb="FF647873"/><name val="Calibri"/></font>
+    <font><b/><i/><sz val="10"/><color rgb="FF4B568C"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FF3B467A"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="10">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCEAE6"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF4F8F7"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF9FBFA"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE8F3E3"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFBF1D9"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF8E4DD"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEAECF7"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF3F1"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFD9E2DF"/></left>
+      <right style="thin"><color rgb="FFD9E2DF"/></right>
+      <top style="thin"><color rgb="FFD9E2DF"/></top>
+      <bottom style="thin"><color rgb="FFD9E2DF"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+  </cellStyleXfs>
+  <cellXfs count="14">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+    <xf numFmtId="0" fontId="3" fillId="8" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="4" fillId="8" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="9" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="1" fillId="9" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+  </cellXfs>
+</styleSheet>"#
+}
+
+const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+
+const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+
+const WORKBOOK_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Activity" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#;
+
+const WORKBOOK_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+
+// ── Minimal PKZIP 2.0 (Stored) writer ──
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut cd: Vec<(u32, u32, u32, &str)> = Vec::with_capacity(entries.len());
+
+    for &(name, data) in entries {
+        let offset = buf.len() as u32;
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+
+        // Local file header
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        buf.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(name_bytes);
+        buf.extend_from_slice(data);
+
+        cd.push((offset, crc, size, name));
+    }
+
+    let cd_offset = buf.len() as u32;
+    for (offset, crc, size, name) in &cd {
+        let name_bytes = name.as_bytes();
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        buf.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        buf.extend_from_slice(&offset.to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+    }
+    let cd_size = buf.len() as u32 - cd_offset;
+    let count = cd.len() as u16;
+
+    // End of central directory
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+/// Build the `.xlsx` bytes for `[from_date, to_date]` inclusive.
+pub(crate) async fn build_activity_xlsx_bytes(
+    pool: &SqlitePool,
+    from_date: &str,
+    to_date: &str,
+) -> Result<Vec<u8>, String> {
+    let start = NaiveDate::parse_from_str(from_date, "%Y-%m-%d")
+        .map_err(|_| format!("Invalid start date: {}", from_date))?;
+    let end = NaiveDate::parse_from_str(to_date, "%Y-%m-%d")
+        .map_err(|_| format!("Invalid end date: {}", to_date))?;
+    if end < start {
+        return Err("End date must be on or after the start date.".into());
+    }
+    let span = (end - start).num_days() + 1;
+    if span > MAX_EXPORT_DAYS {
+        return Err(format!("Date range cannot exceed {} days.", MAX_EXPORT_DAYS));
+    }
+
+    let dates: Vec<NaiveDate> = (0..span).map(|i| start + Duration::days(i)).collect();
+    let date_isos: Vec<String> = dates.iter().map(|d| d.format("%Y-%m-%d").to_string()).collect();
+
+    let slot_rows: Vec<RangeSlotRow> = sqlx::query_as(
+        "SELECT s.log_date, s.slot_index, at.name AS activity_name,
+                ac.name AS category_name, at.default_energy_cost AS energy_cost,
+                ac.energy_weight
+         FROM activity_slots s
+         JOIN activity_types at ON at.id = s.activity_type_id
+         JOIN activity_categories ac ON ac.id = at.category_id
+         WHERE s.log_date >= ? AND s.log_date <= ?
+         ORDER BY s.log_date, s.slot_index",
+    )
+    .bind(from_date)
+    .bind(to_date)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let fatigue_rows: Vec<RangeFatigueRow> = sqlx::query_as(
+        "SELECT log_date, slot_index, CAST(rating AS REAL) AS rating
+         FROM activity_fatigue_ratings
+         WHERE log_date >= ? AND log_date <= ?
+         ORDER BY log_date, slot_index",
+    )
+    .bind(from_date)
+    .bind(to_date)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut slots: HashMap<(String, i64), SlotCell> = HashMap::new();
+    let mut has_early = false;
+    let mut has_late = false;
+    for r in slot_rows {
+        if r.slot_index < 12 {
+            has_early = true;
+        }
+        if r.slot_index >= 46 {
+            has_late = true;
+        }
+        let style = energy_style(&r.category_name, r.energy_cost.as_deref());
+        let load = 0.5 * r.energy_weight.unwrap_or(1.0) * energy_factor(r.energy_cost.as_deref());
+        slots.insert(
+            (r.log_date, r.slot_index),
+            SlotCell { name: r.activity_name, style, load },
+        );
+    }
+
+    let mut fatigues: HashMap<(String, i64), f64> = HashMap::new();
+    let mut fatigue_slots: BTreeMap<i64, bool> = BTreeMap::new();
+    for r in fatigue_rows {
+        if r.slot_index < 12 {
+            has_early = true;
+        }
+        if r.slot_index >= 46 {
+            has_late = true;
+        }
+        fatigue_slots.insert(r.slot_index, true);
+        fatigues.insert((r.log_date, r.slot_index), r.rating);
+    }
+
+    // Chronological slots: always 6:00 AM–10:30 PM (12..=45); include early morning
+    // (0..=11) or late night (46..=47) whenever any day in the range uses them.
+    let mut ordered_slots: Vec<i64> = Vec::with_capacity(48);
+    if has_early {
+        ordered_slots.extend(0..12);
+    }
+    ordered_slots.extend(12..46);
+    if has_late {
+        ordered_slots.extend(46..48);
+    }
+
+    let mut sheet = String::with_capacity(16 * 1024);
+    sheet.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView tabSelected="1" workbookViewId="0">
+      <pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <cols>
+    <col min="1" max="1" width="16" customWidth="1"/>"#,
+    );
+    if !dates.is_empty() {
+        let _ = write!(
+            sheet,
+            r#"<col min="2" max="{}" width="22" customWidth="1"/>"#,
+            dates.len() + 1
+        );
+    }
+    sheet.push_str("</cols><sheetData>");
+
+    // Row 1: header (Time + one column per day)
+    let mut row_num = 1usize;
+    let _ = write!(sheet, r#"<row r="{}" ht="24" customHeight="1">"#, row_num);
+    sheet.push_str(&cell_str(0, row_num, ST_HEADER, "Time"));
+    for (i, d) in dates.iter().enumerate() {
+        let label = d.format("%a %-d %b %Y").to_string();
+        sheet.push_str(&cell_str(i + 1, row_num, ST_HEADER, &label));
+    }
+    sheet.push_str("</row>");
+
+    // Per-day totals tracked while emitting rows
+    let mut day_hours = vec![0.0f64; dates.len()];
+    let mut day_load = vec![0.0f64; dates.len()];
+    let mut day_fatigue_sum = vec![0.0f64; dates.len()];
+    let mut day_fatigue_cnt = vec![0usize; dates.len()];
+
+    for slot_idx in ordered_slots {
+        row_num += 1;
+        let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+        let time_style = if slot_idx % 2 == 0 { ST_TIME_HOUR } else { ST_TIME_HALF };
+        sheet.push_str(&cell_str(0, row_num, time_style, &slot_time_label(slot_idx)));
+
+        for (i, iso) in date_isos.iter().enumerate() {
+            if let Some(cell) = slots.get(&(iso.clone(), slot_idx)) {
+                day_hours[i] += 0.5;
+                day_load[i] += cell.load;
+                sheet.push_str(&cell_str(i + 1, row_num, cell.style, &cell.name));
+            } else {
+                sheet.push_str(&cell_blank(i + 1, row_num, ST_EMPTY));
+            }
+        }
+        sheet.push_str("</row>");
+
+        // Inserted Fatigue Rating row immediately after this slot when any day logged one
+        if fatigue_slots.contains_key(&slot_idx) {
+            row_num += 1;
+            let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+            sheet.push_str(&cell_str(0, row_num, ST_FATIGUE_LABEL, "Fatigue Rating"));
+            for (i, iso) in date_isos.iter().enumerate() {
+                if let Some(&rating) = fatigues.get(&(iso.clone(), slot_idx)) {
+                    day_fatigue_sum[i] += rating;
+                    day_fatigue_cnt[i] += 1;
+                    sheet.push_str(&cell_num(i + 1, row_num, ST_FATIGUE_VAL, rating));
+                } else {
+                    sheet.push_str(&cell_blank(i + 1, row_num, ST_FATIGUE_LABEL));
+                }
+            }
+            sheet.push_str("</row>");
+        }
+    }
+
+    // Blank separator row + summary rows
+    row_num += 2;
+    let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+    sheet.push_str(&cell_str(0, row_num, ST_SUM_LABEL, "Total hours"));
+    for (i, &h) in day_hours.iter().enumerate() {
+        sheet.push_str(&cell_num(i + 1, row_num, ST_SUM_VAL, h));
+    }
+    sheet.push_str("</row>");
+
+    row_num += 1;
+    let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+    sheet.push_str(&cell_str(0, row_num, ST_SUM_LABEL, "Total load"));
+    for (i, &l) in day_load.iter().enumerate() {
+        sheet.push_str(&cell_num(i + 1, row_num, ST_SUM_VAL, l));
+    }
+    sheet.push_str("</row>");
+
+    if day_fatigue_cnt.iter().any(|&c| c > 0) {
+        row_num += 1;
+        let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+        sheet.push_str(&cell_str(0, row_num, ST_FATIGUE_LABEL, "Avg fatigue"));
+        for i in 0..dates.len() {
+            if day_fatigue_cnt[i] > 0 {
+                let avg = day_fatigue_sum[i] / day_fatigue_cnt[i] as f64;
+                sheet.push_str(&cell_num(i + 1, row_num, ST_FATIGUE_VAL, avg));
+            } else {
+                sheet.push_str(&cell_blank(i + 1, row_num, ST_FATIGUE_LABEL));
+            }
+        }
+        sheet.push_str("</row>");
+    }
+
+    // Colour key row
+    row_num += 2;
+    let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
+    sheet.push_str(&cell_str(0, row_num, ST_KEY_LABEL, "Key:"));
+    sheet.push_str(&cell_str(1, row_num, ST_LOW, "Low energy"));
+    sheet.push_str(&cell_str(2, row_num, ST_MED, "Medium energy"));
+    sheet.push_str(&cell_str(3, row_num, ST_HIGH, "High energy"));
+    sheet.push_str(&cell_str(4, row_num, ST_SLEEP, "Sleep"));
+    sheet.push_str(&cell_str(5, row_num, ST_FATIGUE_LABEL, "Fatigue Rating"));
+    sheet.push_str("</row>");
+
+    sheet.push_str("</sheetData></worksheet>");
+
+    Ok(build_zip(&[
+        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
+        ("xl/workbook.xml", WORKBOOK_XML.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.as_bytes()),
+        ("xl/styles.xml", styles_xml().as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+    ]))
+}
+
+#[tauri::command]
+pub async fn export_activity_xlsx(
+    pool: State<'_, SqlitePool>,
+    from_date: String,
+    to_date: String,
+) -> Result<String, String> {
+    let bytes = build_activity_xlsx_bytes(&pool, &from_date, &to_date).await?;
+    let dir = get_data_dir().join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let filename = if from_date == to_date {
+        format!("activity-{}.xlsx", from_date)
+    } else {
+        format!("activity-{}-to-{}.xlsx", from_date, to_date)
+    };
+    let path = dir.join(filename);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+
+    // Open in Excel / default spreadsheet viewer (best-effort so export still reports the path).
+    let _ = tauri_plugin_opener::open_path(&path, None::<&str>);
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calamine::{Data, Reader, Xlsx};
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::io::Cursor;
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[test]
+    fn column_letters_handle_single_and_double_letters() {
+        assert_eq!(col_letter(0), "A");
+        assert_eq!(col_letter(25), "Z");
+        assert_eq!(col_letter(26), "AA");
+        assert_eq!(col_letter(27), "AB");
+    }
+
+    #[test]
+    fn sleep_category_stays_white_and_energy_levels_map_correctly() {
+        assert_eq!(energy_style("Sleep", Some("Low")), ST_SLEEP);
+        assert_eq!(energy_style("Sleep / Rest", Some("High")), ST_SLEEP);
+        assert_eq!(energy_style("Screen / Sedentary", Some("Low")), ST_LOW);
+        assert_eq!(energy_style("Domestic", Some("Medium")), ST_MED);
+        assert_eq!(energy_style("Physical / Active", Some("High")), ST_HIGH);
+    }
+
+    #[tokio::test]
+    async fn generated_xlsx_round_trips_through_calamine_with_days_and_fatigue() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO activity_categories (name, energy_weight, load_group) VALUES ('Sleep', 0.0, 'sensory')")
+            .execute(&pool).await.unwrap();
+        let sleep_cat: (i64,) = sqlx::query_as("SELECT id FROM activity_categories WHERE name = 'Sleep'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost) VALUES ('Nap', ?, 'Low')")
+            .bind(sleep_cat.0).execute(&pool).await.unwrap();
+
+        let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
+            .fetch_one(&pool).await.unwrap();
+        let nap: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Nap'")
+            .fetch_one(&pool).await.unwrap();
+
+        sqlx::query("INSERT INTO activity_slots (log_date, slot_index, activity_type_id) VALUES ('2026-12-01', 12, ?)")
+            .bind(walking.0).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO activity_slots (log_date, slot_index, activity_type_id) VALUES ('2026-12-02', 12, ?)")
+            .bind(nap.0).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO activity_fatigue_ratings (log_date, slot_index, rating) VALUES ('2026-12-01', 12, 6.5)")
+            .execute(&pool).await.unwrap();
+
+        let bytes = build_activity_xlsx_bytes(&pool, "2026-12-01", "2026-12-02").await.unwrap();
+        let mut wb: Xlsx<_> = calamine::open_workbook_from_rs(Cursor::new(bytes)).unwrap();
+        let range = wb.worksheet_range("Activity").unwrap();
+
+        // Row 0: Header -> Time | Tue 1 Dec 2026 | Wed 2 Dec 2026
+        assert_eq!(range.get((0, 0)), Some(&Data::String("Time".into())));
+        assert_eq!(range.get((0, 1)), Some(&Data::String("Tue 1 Dec 2026".into())));
+        assert_eq!(range.get((0, 2)), Some(&Data::String("Wed 2 Dec 2026".into())));
+
+        // Row 1: 6:00 AM -> Walking | Nap
+        assert_eq!(range.get((1, 0)), Some(&Data::String("6:00 AM".into())));
+        assert_eq!(range.get((1, 1)), Some(&Data::String("Walking".into())));
+        assert_eq!(range.get((1, 2)), Some(&Data::String("Nap".into())));
+
+        // Row 2: Inserted Fatigue Rating row right after 6:00 AM -> 6.5 | empty
+        assert_eq!(range.get((2, 0)), Some(&Data::String("Fatigue Rating".into())));
+        assert_eq!(range.get((2, 1)), Some(&Data::Float(6.5)));
+    }
+}

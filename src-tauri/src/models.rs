@@ -222,6 +222,14 @@ pub struct ActivitySlot {
     pub activity_type_id: i64,
 }
 
+/// An intraday fatigue rating (0.0–10.0) anchored to a 30-minute slot on the Activity page.
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct ActivityFatigueRating {
+    pub log_date: String,
+    pub slot_index: i64,
+    pub rating: f64,
+}
+
 // The PEM risk model's types (PemCalibration, PemPrediction) were removed with the
 // model itself — see migration 20240622. Activity load is now computed on demand in
 // commands/pacing.rs and never stored.

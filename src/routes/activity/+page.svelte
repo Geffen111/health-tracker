@@ -1,8 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { page } from '$app/stores';
-  import { formatDateLong, todayISO, shiftISO } from '$lib/formatDate';
+  import { formatDateLong, todayISO, shiftISO, weekdayIndex } from '$lib/formatDate';
   import DayPicker from '$lib/components/DayPicker.svelte';
   import { dateFromUrl, pushDate } from '$lib/dateParam';
   import { computeDayLoad } from '$lib/load';
@@ -22,9 +22,47 @@
   // visible; overnight 11:00 PM – 6:00 AM lives in a collapsed-by-default section.
   const DAY_SLOTS = Array.from({ length: 34 }, (_, i) => i + 12); // 12 (6:00 AM) .. 45 (10:30 PM)
   const NIGHT_SLOTS = [46, 47, ...Array.from({ length: 12 }, (_, i) => i)]; // 11:00 PM, 11:30 PM, 12:00 AM .. 5:30 AM
+  const FATIGUE_OPTION = '__fatigue__';
   let slotMap = $state<Record<number, number>>({});
+  // Inserted Fatigue Rating rows anchored to a slot_index (does not take up a timeslot).
+  let fatigueMap = $state<Record<number, string>>({});
   let showOvernight = $state(false);
   let saveChain: Promise<void> = Promise.resolve();
+
+  // ── Excel export panel ──
+  let showExport = $state(false);
+  let exportFrom = $state(shiftISO(dateFromUrl($page.url), -6));
+  let exportTo = $state(dateFromUrl($page.url));
+  let exportingXlsx = $state(false);
+
+  function setExportPreset(days: number | 'week') {
+    if (days === 'week') {
+      const mondayOffset = (weekdayIndex(selectedDate) + 6) % 7;
+      exportFrom = shiftISO(selectedDate, -mondayOffset);
+      const sunday = shiftISO(exportFrom, 6);
+      exportTo = sunday > today ? today : sunday;
+    } else {
+      exportTo = selectedDate;
+      exportFrom = shiftISO(selectedDate, -(days - 1));
+    }
+  }
+
+  async function runExportXlsx() {
+    if (!exportFrom || !exportTo || exportingXlsx) return;
+    exportingXlsx = true;
+    try {
+      const path = await invoke<string>('export_activity_xlsx', {
+        fromDate: exportFrom,
+        toDate: exportTo,
+      });
+      showToast(`Exported to ${path}`);
+      showExport = false;
+    } catch (e) {
+      showToast(`Export failed: ${e}`, 'error');
+    } finally {
+      exportingXlsx = false;
+    }
+  }
 
   function slotLabel(index: number): string {
     const h24 = Math.floor(index / 2);
@@ -38,6 +76,14 @@
     if (group === 'physical') return 'var(--accent)';
     if (group === 'cognitive') return 'var(--peri)';
     return 'var(--amber)';
+  }
+
+  function energyTier(actType: any | undefined, cat: any | undefined): '' | 'tier-low' | 'tier-medium' | 'tier-high' | 'tier-sleep' {
+    if (!actType) return '';
+    if (cat?.name?.toLowerCase().includes('sleep')) return 'tier-sleep';
+    if (actType.default_energy_cost === 'Low') return 'tier-low';
+    if (actType.default_energy_cost === 'High') return 'tier-high';
+    return 'tier-medium';
   }
 
   function fmtHours(h: number): string {
@@ -85,15 +131,19 @@
 
   async function loadDayActivities() {
     const date = selectedDate;
-    const [dayEntries, daySlots] = await Promise.all([
+    const [dayEntries, daySlots, dayFatigues] = await Promise.all([
       invoke<any[]>('get_activities_for_date', { date }),
       invoke<{ log_date: string; slot_index: number; activity_type_id: number }[]>('get_activity_slots_for_date', { date }),
+      invoke<{ log_date: string; slot_index: number; rating: number }[]>('get_activity_fatigue_for_date', { date }),
     ]);
     if (date !== selectedDate) return;
     entries = dayEntries;
     const map: Record<number, number> = {};
     for (const s of daySlots) map[s.slot_index] = s.activity_type_id;
     slotMap = map;
+    const fMap: Record<number, string> = {};
+    for (const f of dayFatigues) fMap[f.slot_index] = f.rating.toFixed(1);
+    fatigueMap = fMap;
   }
 
   function getType(typeId: number): any | undefined {
@@ -104,7 +154,9 @@
   }
 
   let filledCount = $derived(Object.keys(slotMap).length);
-  let overnightFilledCount = $derived(NIGHT_SLOTS.filter((i) => slotMap[i] != null).length);
+  let overnightFilledCount = $derived(
+    NIGHT_SLOTS.filter((i) => slotMap[i] != null || i in fatigueMap).length
+  );
   let totalEntryHours = $derived(entries.reduce((sum, e) => sum + (Number(e.duration_hours) || 0), 0));
   let isLegacyDay = $derived(filledCount === 0 && entries.length > 0);
 
@@ -125,6 +177,71 @@
         if (date === selectedDate) entries = updated;
       } catch (e) {
         showToast(`Couldn't save slot: ${e}`, 'error');
+        if (date === selectedDate) await loadDayActivities();
+      }
+    });
+  }
+
+  function handleSlotChange(slotIdx: number, e: Event & { currentTarget: HTMLSelectElement }) {
+    const val = e.currentTarget.value;
+    if (val === FATIGUE_OPTION) {
+      // Keep the timeslot's existing activity intact and insert a Fatigue Rating row right below it.
+      e.currentTarget.value = slotMap[slotIdx] != null ? String(slotMap[slotIdx]) : '';
+      if (!(slotIdx in fatigueMap)) {
+        fatigueMap = { ...fatigueMap, [slotIdx]: '' };
+      }
+      tick().then(() => {
+        const input = document.getElementById(`fatigue-input-${slotIdx}`) as HTMLInputElement | null;
+        input?.focus();
+        input?.select();
+      });
+      return;
+    }
+    setSlot(slotIdx, val ? Number(val) : null);
+  }
+
+  function saveFatigue(slotIdx: number) {
+    const date = selectedDate;
+    const raw = (fatigueMap[slotIdx] ?? '').trim();
+    if (raw === '') {
+      removeFatigue(slotIdx);
+      return;
+    }
+    const parsed = parseFloat(raw);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10) {
+      showToast('Enter a fatigue rating between 0.0 and 10.0', 'error');
+      return;
+    }
+    const rounded = Math.round(parsed * 10) / 10;
+    fatigueMap = { ...fatigueMap, [slotIdx]: rounded.toFixed(1) };
+    saveChain = saveChain.then(async () => {
+      try {
+        await invoke('set_activity_fatigue_rating', {
+          logDate: date,
+          slotIndex: slotIdx,
+          rating: rounded,
+        });
+      } catch (e) {
+        showToast(`Couldn't save fatigue rating: ${e}`, 'error');
+        if (date === selectedDate) await loadDayActivities();
+      }
+    });
+  }
+
+  function removeFatigue(slotIdx: number) {
+    const date = selectedDate;
+    const next = { ...fatigueMap };
+    delete next[slotIdx];
+    fatigueMap = next;
+    saveChain = saveChain.then(async () => {
+      try {
+        await invoke('set_activity_fatigue_rating', {
+          logDate: date,
+          slotIndex: slotIdx,
+          rating: null,
+        });
+      } catch (e) {
+        showToast(`Couldn't remove fatigue rating: ${e}`, 'error');
         if (date === selectedDate) await loadDayActivities();
       }
     });
@@ -418,7 +535,8 @@
   {@const actType = typeId != null ? getType(typeId) : undefined}
   {@const cat = actType ? getCategory(actType.category_id) : undefined}
   {@const color = cat ? loadGroupColor(cat.load_group) : null}
-  <div class="slot-row" class:filled={typeId != null} class:hour-mark={slotIdx % 2 === 0}>
+  {@const tier = energyTier(actType, cat)}
+  <div class="slot-row {tier}" class:filled={typeId != null} class:hour-mark={slotIdx % 2 === 0}>
     <span class="slot-time" class:half={slotIdx % 2 === 1}>{slotLabel(slotIdx)}</span>
     <span class="slot-dot" style:background={color ?? 'transparent'} class:on={color != null}></span>
     <div class="slot-select-wrap">
@@ -426,10 +544,11 @@
         class="slot-select"
         class:empty={typeId == null}
         value={typeId != null ? String(typeId) : ''}
-        onchange={(e) => setSlot(slotIdx, e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+        onchange={(e) => handleSlotChange(slotIdx, e)}
         aria-label="Activity at {slotLabel(slotIdx)}"
       >
         <option value="">—</option>
+        <option value={FATIGUE_OPTION}>+ Fatigue Rating</option>
         {#each typesByCategory as group (group.cat.id)}
           {#if group.types.length}
             <optgroup label={group.cat.name}>
@@ -465,6 +584,38 @@
       {/if}
     </div>
   </div>
+  {#if slotIdx in fatigueMap}
+    <div class="fatigue-row">
+      <span class="fatigue-badge">Fatigue</span>
+      <div class="fatigue-input-wrap">
+        <input
+          id="fatigue-input-{slotIdx}"
+          class="fatigue-input"
+          type="number"
+          min="0"
+          max="10"
+          step="0.1"
+          inputmode="decimal"
+          placeholder="0.0 – 10.0"
+          bind:value={fatigueMap[slotIdx]}
+          onchange={() => saveFatigue(slotIdx)}
+          onkeydown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
+          aria-label="Fatigue rating at {slotLabel(slotIdx)}"
+        />
+        <span class="fatigue-unit">/ 10</span>
+      </div>
+      <div class="slot-actions">
+        <button
+          class="slot-btn clear"
+          onclick={() => removeFatigue(slotIdx)}
+          aria-label="Remove fatigue rating at {slotLabel(slotIdx)}"
+          title="Remove fatigue rating"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </div>
+  {/if}
 {/snippet}
 
 <div class="page-header">
@@ -473,6 +624,17 @@
     <div class="page-subtitle">Pick an activity for each 30 minutes — load is totalled automatically</div>
   </div>
   <div class="header-actions">
+    <button
+      class="export-toggle-btn"
+      class:active={showExport}
+      onclick={() => {
+        showExport = !showExport;
+        if (showExport) setExportPreset(7);
+      }}
+    >
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 11l5 4 5-4M5 20h14"/></svg>
+      Export Excel
+    </button>
     <div class="day-nav">
       <button class="day-arrow" onclick={prevDay} aria-label="Previous day">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg>
@@ -485,11 +647,44 @@
   </div>
 </div>
 
+{#if showExport}
+  <div class="export-bar">
+    <div class="export-bar-left">
+      <div class="export-bar-title">Export schedule to Excel (.xlsx)</div>
+      <div class="export-bar-sub">One day per column, keeping Low / Medium / High colours and Fatigue Rating rows.</div>
+    </div>
+    <div class="export-bar-controls">
+      <div class="export-presets">
+        <button class="preset-chip" onclick={() => setExportPreset(7)}>7 days</button>
+        <button class="preset-chip" onclick={() => setExportPreset(14)}>14 days</button>
+        <button class="preset-chip" onclick={() => setExportPreset(30)}>30 days</button>
+        <button class="preset-chip" onclick={() => setExportPreset('week')}>This week</button>
+      </div>
+      <div class="export-dates">
+        <label class="date-label">From <input type="date" bind:value={exportFrom} max={exportTo || today} class="date-input" /></label>
+        <label class="date-label">To <input type="date" bind:value={exportTo} min={exportFrom} max={today} class="date-input" /></label>
+        <button class="add-btn" onclick={runExportXlsx} disabled={exportingXlsx || !exportFrom || !exportTo || exportFrom > exportTo}>
+          {exportingXlsx ? 'Exporting…' : 'Export .xlsx'}
+        </button>
+        <button class="note-cancel" onclick={() => (showExport = false)}>Cancel</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <div class="two-col">
   <div class="col">
     <div class="list-card">
       <div class="list-header">
-        <span class="card-heading">Daily schedule</span>
+        <div class="list-head-left">
+          <span class="card-heading">Daily schedule</span>
+          <div class="energy-legend">
+            <span class="leg-pill tier-low">Low</span>
+            <span class="leg-pill tier-medium">Medium</span>
+            <span class="leg-pill tier-high">High</span>
+            <span class="leg-pill tier-sleep">Sleep</span>
+          </div>
+        </div>
         <span class="list-count">
           {#if filledCount > 0}
             {fmtHours(filledCount * 0.5)} h logged
@@ -859,17 +1054,30 @@
   .card-subtitle { font-size:12.5px; color:var(--ts); margin-top:2px; }
 
   .list-card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:8px 0 10px; box-shadow:var(--shadow); }
-  .list-header { display:flex; justify-content:space-between; align-items:center; padding:14px 20px 12px; }
+  .list-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; padding:14px 20px 12px; }
+  .list-head-left { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
   .list-count { font-size:12px; color:var(--tm); font-weight:600; font-variant-numeric:tabular-nums; }
   .empty-list { color:var(--ts); text-align:center; padding:24px; font-size:13px; }
+
+  .energy-legend { display:flex; align-items:center; gap:5px; }
+  .leg-pill { font-size:10.5px; font-weight:700; color:var(--ts); padding:2px 8px; border-radius:999px; border:1px solid var(--border); }
+
+  /* Soft energy-load tints (Sleep stays plain card white) */
+  .tier-low { background:#EDF5E8; }
+  .tier-medium { background:#FBF3DF; }
+  .tier-high { background:#F9EAE5; }
+  .tier-sleep { background:var(--card); }
+  :global(.dark) .tier-low { background:rgba(163, 201, 138, 0.13); }
+  :global(.dark) .tier-medium { background:rgba(217, 169, 92, 0.15); }
+  :global(.dark) .tier-high { background:rgba(209, 122, 98, 0.17); }
+  :global(.dark) .tier-sleep { background:var(--card); }
 
   .legacy-note { margin:0 16px 10px; padding:10px 13px; border-radius:11px; background:var(--amber-soft); color:var(--amber-fg); font-size:12px; line-height:1.5; }
   .legacy-note strong { font-weight:700; }
 
   .slots-list { display:flex; flex-direction:column; }
-  .slot-row { display:flex; align-items:center; gap:10px; padding:4px 16px 4px 20px; border-top:1px dashed var(--border); }
+  .slot-row { display:flex; align-items:center; gap:10px; padding:4px 16px 4px 20px; border-top:1px dashed var(--border); transition:background .12s; }
   .slot-row.hour-mark { border-top:1px solid var(--border); }
-  .slot-row.filled { background:var(--inset); }
   .slot-time { width:66px; flex-shrink:0; font-size:12px; font-weight:700; color:var(--ts); font-variant-numeric:tabular-nums; }
   .slot-time.half { font-weight:500; color:var(--tm); }
   .slot-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; opacity:0; transition:opacity .12s; }
@@ -877,12 +1085,35 @@
   .slot-select-wrap { position:relative; flex:1; min-width:0; }
   .slot-select { width:100%; background:transparent; border:1px solid transparent; border-radius:9px; padding:6px 28px 6px 10px; font-size:13px; font-weight:600; color:var(--tp); cursor:pointer; appearance:none; transition:background .12s, border-color .12s; }
   .slot-select.empty { font-weight:400; color:var(--tm); }
-  .slot-select:hover, .slot-select:focus { background:var(--card); border-color:var(--border); outline:none; }
+  .slot-select:hover, .slot-select:focus { background:rgba(255,255,255,.55); border-color:var(--border); outline:none; }
+  :global(.dark) .slot-select:hover, :global(.dark) .slot-select:focus { background:rgba(255,255,255,.06); }
   .slot-chevron { position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:10px; }
   .slot-actions { width:56px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:2px; }
   .slot-btn { width:26px; height:26px; border-radius:7px; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
   .slot-btn:hover { background:var(--card); color:var(--accent-fg); }
   .slot-btn.clear:hover { color:var(--red-fg); }
+
+  /* Inserted Fatigue Rating row */
+  .fatigue-row { display:flex; align-items:center; gap:10px; padding:5px 16px 5px 17px; border-top:1px dashed var(--border); border-left:3px solid var(--peri); background:var(--peri-soft); }
+  .fatigue-badge { width:66px; flex-shrink:0; font-size:11px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--peri); }
+  .fatigue-input-wrap { flex:1; display:flex; align-items:center; gap:7px; }
+  .fatigue-input { width:112px; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:5px 9px; font-size:13px; font-weight:700; color:var(--tp); font-variant-numeric:tabular-nums; }
+  .fatigue-input:focus { outline:none; border-color:var(--peri); }
+  .fatigue-unit { font-size:12px; font-weight:600; color:var(--ts); }
+
+  /* Excel export bar */
+  .export-toggle-btn { display:inline-flex; align-items:center; gap:7px; background:var(--card); color:var(--tp); border:1px solid var(--border); border-radius:999px; padding:9px 15px; font-size:12.5px; font-weight:700; cursor:pointer; box-shadow:var(--shadow); }
+  .export-toggle-btn:hover, .export-toggle-btn.active { background:var(--accent-soft); color:var(--accent-fg); border-color:var(--accent-soft); }
+  .export-bar { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:16px 20px; box-shadow:var(--shadow); margin-bottom:16px; display:flex; flex-direction:column; gap:12px; }
+  .export-bar-title { font-family:'Source Serif 4',serif; font-size:16px; font-weight:600; color:var(--tp); }
+  .export-bar-sub { font-size:12px; color:var(--ts); margin-top:2px; }
+  .export-bar-controls { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .export-presets { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .preset-chip { background:var(--inset); border:1px solid var(--border); border-radius:999px; padding:5px 11px; font-size:11.5px; font-weight:600; color:var(--ts); cursor:pointer; }
+  .preset-chip:hover { background:var(--accent-soft); color:var(--accent-fg); border-color:var(--accent-soft); }
+  .export-dates { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .date-label { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; color:var(--ts); }
+  .date-input { background:var(--inset); border:1px solid var(--border); border-radius:10px; padding:7px 10px; font-size:12.5px; color:var(--tp); }
 
   .overnight-section { border-top:1px solid var(--border); margin-top:4px; }
   .overnight-toggle { width:100%; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 20px; background:transparent; border:none; cursor:pointer; font-family:inherit; text-align:left; color:var(--ts); }
