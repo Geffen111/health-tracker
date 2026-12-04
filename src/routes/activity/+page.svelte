@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { onMount, tick } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { page } from '$app/stores';
   import { formatDateLong, todayISO, shiftISO, weekdayIndex } from '$lib/formatDate';
   import DayPicker from '$lib/components/DayPicker.svelte';
@@ -155,7 +155,7 @@
 
   let filledCount = $derived(Object.keys(slotMap).length);
   let overnightFilledCount = $derived(
-    NIGHT_SLOTS.filter((i) => slotMap[i] != null || i in fatigueMap).length
+    NIGHT_SLOTS.filter((i) => slotMap[i] != null || fatigueMap[i] !== undefined).length
   );
   let totalEntryHours = $derived(entries.reduce((sum, e) => sum + (Number(e.duration_hours) || 0), 0));
   let isLegacyDay = $derived(filledCount === 0 && entries.length > 0);
@@ -182,12 +182,36 @@
     });
   }
 
+  // Pending debounced fatigue saves, keyed by `${date}|${slotIdx}`, so typing saves
+  // automatically and can be flushed before navigating away or switching days.
+  const fatigueTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; flush: () => void }>();
+
+  function cancelFatigueTimer(date: string, slotIdx: number) {
+    const key = `${date}|${slotIdx}`;
+    const pending = fatigueTimers.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      fatigueTimers.delete(key);
+    }
+  }
+
+  function flushPendingFatigueSaves() {
+    const pending = [...fatigueTimers.values()];
+    fatigueTimers.clear();
+    for (const p of pending) {
+      clearTimeout(p.timer);
+      p.flush();
+    }
+  }
+
+  onDestroy(flushPendingFatigueSaves);
+
   function handleSlotChange(slotIdx: number, e: Event & { currentTarget: HTMLSelectElement }) {
     const val = e.currentTarget.value;
     if (val === FATIGUE_OPTION) {
       // Keep the timeslot's existing activity intact and insert a Fatigue Rating row right below it.
       e.currentTarget.value = slotMap[slotIdx] != null ? String(slotMap[slotIdx]) : '';
-      if (!(slotIdx in fatigueMap)) {
+      if (fatigueMap[slotIdx] === undefined) {
         fatigueMap = { ...fatigueMap, [slotIdx]: '' };
       }
       tick().then(() => {
@@ -200,11 +224,46 @@
     setSlot(slotIdx, val ? Number(val) : null);
   }
 
-  function saveFatigue(slotIdx: number) {
+  function queueFatigueDbWrite(date: string, slotIdx: number, rating: number | null) {
+    saveChain = saveChain.then(async () => {
+      try {
+        await invoke('set_activity_fatigue_rating', {
+          logDate: date,
+          slotIndex: slotIdx,
+          rating,
+        });
+      } catch (e) {
+        showToast(`Couldn't save fatigue rating: ${e}`, 'error');
+        if (date === selectedDate) await loadDayActivities();
+      }
+    });
+  }
+
+  function onFatigueInput(slotIdx: number, value: string) {
     const date = selectedDate;
-    const raw = (fatigueMap[slotIdx] ?? '').trim();
+    fatigueMap = { ...fatigueMap, [slotIdx]: value };
+    cancelFatigueTimer(date, slotIdx);
+    const trimmed = String(value ?? '').trim();
+    if (trimmed === '') return;
+    const parsed = parseFloat(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10) return;
+    const rounded = Math.round(parsed * 10) / 10;
+    const key = `${date}|${slotIdx}`;
+    const flush = () => queueFatigueDbWrite(date, slotIdx, rounded);
+    const timer = setTimeout(() => {
+      fatigueTimers.delete(key);
+      flush();
+    }, 250);
+    fatigueTimers.set(key, { timer, flush });
+  }
+
+  function saveFatigue(slotIdx: number, value?: string) {
+    const date = selectedDate;
+    cancelFatigueTimer(date, slotIdx);
+    const raw = String(value ?? fatigueMap[slotIdx] ?? '').trim();
     if (raw === '') {
-      removeFatigue(slotIdx);
+      // Clear from DB if previously saved, but keep the row open until dismissed with ×.
+      queueFatigueDbWrite(date, slotIdx, null);
       return;
     }
     const parsed = parseFloat(raw);
@@ -214,37 +273,16 @@
     }
     const rounded = Math.round(parsed * 10) / 10;
     fatigueMap = { ...fatigueMap, [slotIdx]: rounded.toFixed(1) };
-    saveChain = saveChain.then(async () => {
-      try {
-        await invoke('set_activity_fatigue_rating', {
-          logDate: date,
-          slotIndex: slotIdx,
-          rating: rounded,
-        });
-      } catch (e) {
-        showToast(`Couldn't save fatigue rating: ${e}`, 'error');
-        if (date === selectedDate) await loadDayActivities();
-      }
-    });
+    queueFatigueDbWrite(date, slotIdx, rounded);
   }
 
   function removeFatigue(slotIdx: number) {
     const date = selectedDate;
+    cancelFatigueTimer(date, slotIdx);
     const next = { ...fatigueMap };
     delete next[slotIdx];
     fatigueMap = next;
-    saveChain = saveChain.then(async () => {
-      try {
-        await invoke('set_activity_fatigue_rating', {
-          logDate: date,
-          slotIndex: slotIdx,
-          rating: null,
-        });
-      } catch (e) {
-        showToast(`Couldn't remove fatigue rating: ${e}`, 'error');
-        if (date === selectedDate) await loadDayActivities();
-      }
-    });
+    queueFatigueDbWrite(date, slotIdx, null);
   }
 
   // ── Manage: categories & activity types ──
@@ -336,7 +374,7 @@
     }))
   );
 
-  function goDay(d: string) { selectedDate = d; pushDate(selectedDate); loadDayActivities(); loadExposures(); loadNotes(); }
+  function goDay(d: string) { flushPendingFatigueSaves(); selectedDate = d; pushDate(selectedDate); loadDayActivities(); loadExposures(); loadNotes(); }
   function prevDay() { goDay(shiftISO(selectedDate, -1)); }
   function nextDay() { goDay(shiftISO(selectedDate, 1)); }
 
@@ -584,7 +622,7 @@
       {/if}
     </div>
   </div>
-  {#if slotIdx in fatigueMap}
+  {#if fatigueMap[slotIdx] !== undefined}
     <div class="fatigue-row">
       <span class="fatigue-badge">Fatigue</span>
       <div class="fatigue-input-wrap">
@@ -597,8 +635,9 @@
           step="0.1"
           inputmode="decimal"
           placeholder="0.0 – 10.0"
-          bind:value={fatigueMap[slotIdx]}
-          onchange={() => saveFatigue(slotIdx)}
+          value={fatigueMap[slotIdx] ?? ''}
+          oninput={(e) => onFatigueInput(slotIdx, e.currentTarget.value)}
+          onchange={(e) => saveFatigue(slotIdx, e.currentTarget.value)}
           onkeydown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
           aria-label="Fatigue rating at {slotLabel(slotIdx)}"
         />
