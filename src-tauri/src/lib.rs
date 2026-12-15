@@ -126,6 +126,7 @@ pub fn run() {
             commands::activity::delete_activity_category,
             commands::activity::create_activity_type,
             commands::activity::update_activity_type,
+            commands::activity::set_activity_type_archived,
             commands::activity::delete_activity_type,
             commands::pacing::get_daily_loads,
             commands::pacing::get_activity_history,

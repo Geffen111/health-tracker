@@ -227,19 +227,23 @@ Categories and activity types were **seed-only** until now: the migrations creat
 nothing in the app could add, rename or retune one. Both are now managed from a collapsible
 **Manage activities & categories** panel at the bottom of the Activity page.
 
-- Categories: name, `energy_weight`, and `load_group`.
-- Activity types: name, category, `default_exertion` (1-5; migrated from `default_energy_cost`),
-  plus a count of days logged.
+- Categories: name, `energy_weight`, `load_group`, and `sort_order` (reorganised into 11 domain
+  categories in migration `20240710_activity_categories_reorg.sql`, replacing the legacy
+  Low/Medium/High split buckets).
+- Activity types: name, category, `default_exertion` (`0` for Sleep/no-load; `1–5` scale otherwise;
+  migrated from `default_energy_cost`), `archived` flag (hides from daily slot pickers while keeping
+  history intact), plus a count of days logged.
 - Individual 30-minute slots can override the type default for one occurrence via
-  `activity_slots.exertion`; omitted means “use the activity default”. `activity_slots.applied_exertion`
-  snapshots the value used when the slot was last written, and `activity_log.exertion` carries that
-  value into the rolled-up rows, so Pacing, Dashboard, exports and the weekly summary all read one
-  consistent history even if the type default is retuned later.
-- Load is now duration x category `energy_weight` x exertion factor (`1=0.5`, `2=0.7`,
+  `activity_slots.exertion`; omitted means “use the activity default”. `Sleep` stays off the 1–5
+  scale and is always `0` (`0.0` load). `activity_slots.applied_exertion` snapshots the value used
+  when the slot was last written, and `activity_log.exertion` carries that value into the rolled-up
+  rows, so Pacing, Dashboard, exports and the weekly summary all read one consistent history even if
+  the type default is retuned later.
+- Load is now duration x category `energy_weight` x exertion factor (`0=0.0`, `1=0.5`, `2=0.7`,
   `3=1.0`, `4=1.5`, `5=2.0`). `default_energy_cost` / `energy_cost` remain in the schema for
   backwards compatibility and are derived from exertion, but new calculations must use exertion.
 - Commands live in `commands/activity.rs`: `create/update/delete_activity_category`,
-  `create/update/delete_activity_type`, `list_activity_types_with_usage`.
+  `create/update/set_activity_type_archived/delete_activity_type`, `list_activity_types_with_usage`.
 
 **`load_group` is new** (migration `20240623_activity_category_load_group.sql`). Which load
 bucket a category fed used to be inferred from substrings of its *name*, duplicated in

@@ -18,14 +18,16 @@ use tauri::State;
 
 /// Load = duration x category energy weight x energy-cost factor. The cost falls back to
 /// the activity type's default when an entry has none (older rows predate the auto-fill).
-pub(crate) const EFFECTIVE_EXERTION_EXPR: &str = "COALESCE(al.exertion, at.default_exertion, \
-     CASE LOWER(COALESCE(al.energy_cost, at.default_energy_cost, 'Medium')) \
-       WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END)";
+/// Sleep always resolves to 0 (off the 1-5 scale and zero load).
+pub(crate) const EFFECTIVE_EXERTION_EXPR: &str = "CASE WHEN LOWER(TRIM(at.name)) = 'sleep' THEN 0 \
+     ELSE COALESCE(al.exertion, at.default_exertion, \
+       CASE LOWER(COALESCE(al.energy_cost, at.default_energy_cost, 'Medium')) \
+         WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END) END";
 
 pub(crate) fn load_expr() -> String {
     format!("al.duration_hours * COALESCE(ac.energy_weight, 1.0) * \
      CASE {eff} \
-       WHEN 1 THEN 0.5 WHEN 2 THEN 0.7 WHEN 3 THEN 1.0 WHEN 4 THEN 1.5 ELSE 2.0 END", eff = EFFECTIVE_EXERTION_EXPR)
+       WHEN 0 THEN 0.0 WHEN 1 THEN 0.5 WHEN 2 THEN 0.7 WHEN 3 THEN 1.0 WHEN 4 THEN 1.5 ELSE 2.0 END", eff = EFFECTIVE_EXERTION_EXPR)
 }
 
 /// Which of the three load buckets a category feeds. Stored per category and edited on the

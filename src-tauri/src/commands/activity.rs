@@ -3,16 +3,20 @@ use sqlx::SqlitePool;
 use tauri::State;
 
 fn valid_exertion(value: i64) -> Result<i64, String> {
-    if (1..=5).contains(&value) {
+    if (0..=5).contains(&value) {
         Ok(value)
     } else {
-        Err("Exertion must be between 1 and 5.".to_string())
+        Err("Exertion must be between 0 and 5.".to_string())
     }
+}
+
+fn is_sleep_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("sleep")
 }
 
 fn legacy_cost(value: i64) -> &'static str {
     match value {
-        1 | 2 => "Low",
+        0 | 1 | 2 => "Low",
         3 => "Medium",
         _ => "High",
     }
@@ -20,7 +24,7 @@ fn legacy_cost(value: i64) -> &'static str {
 
 #[tauri::command]
 pub async fn list_activity_categories(pool: State<'_, SqlitePool>) -> Result<Vec<ActivityCategory>, String> {
-    sqlx::query_as::<_, ActivityCategory>("SELECT * FROM activity_categories ORDER BY name")
+    sqlx::query_as::<_, ActivityCategory>("SELECT * FROM activity_categories ORDER BY sort_order, name")
         .fetch_all(&*pool)
         .await
         .map_err(|e| e.to_string())
@@ -99,18 +103,19 @@ pub async fn set_activity_duration(
         return Ok(());
     }
 
-    let energy: Option<(Option<String>, i64)> = sqlx::query_as(
-        "SELECT default_energy_cost, default_exertion FROM activity_types WHERE id = ?")
+    let energy: Option<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT name, default_energy_cost, default_exertion FROM activity_types WHERE id = ?")
         .bind(activity_type_id)
         .fetch_optional(&*pool).await.map_err(|e| e.to_string())?;
-    let (default_cost, default_exertion) = energy.unwrap_or((Some("Medium".to_string()), 3));
-    let default_exertion = exertion.unwrap_or(default_exertion).clamp(1, 5);
+    let (type_name, default_cost, default_exertion) = energy.unwrap_or((String::new(), Some("Medium".to_string()), 3));
+    let is_sleep = is_sleep_name(&type_name);
+    let default_exertion = if is_sleep { 0 } else { exertion.unwrap_or(default_exertion).clamp(0, 5) };
     let energy_cost = legacy_cost(default_exertion).to_string();
     let _ = default_cost;
 
     match existing {
         Some((id, existing_exertion)) => {
-            let selected_exertion = exertion.unwrap_or(existing_exertion).clamp(1, 5);
+            let selected_exertion = if is_sleep { 0 } else { exertion.unwrap_or(existing_exertion).clamp(0, 5) };
             let energy_cost = legacy_cost(selected_exertion).to_string();
             sqlx::query("UPDATE activity_log SET duration_hours = ?, energy_cost = ?, exertion = ? WHERE id = ?")
                 .bind(duration_hours).bind(&energy_cost).bind(selected_exertion).bind(id)
@@ -177,17 +182,18 @@ async fn write_activity_slot(
 
     match activity_type_id {
         Some(tid) => {
-            let applied_exertion = match exertion {
-                Some(value) => value,
-                None => sqlx::query_scalar::<_, Option<i64>>(
-                    "SELECT default_exertion FROM activity_types WHERE id = ?",
-                )
-                .bind(tid)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .unwrap_or(3),
+            let type_info: Option<(String, i64)> = sqlx::query_as(
+                "SELECT name, default_exertion FROM activity_types WHERE id = ?",
+            )
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let (type_name, default_exertion) = type_info.unwrap_or((String::new(), 3));
+            let (stored_override, applied_exertion) = if is_sleep_name(&type_name) {
+                (None, 0)
+            } else {
+                (exertion, exertion.unwrap_or(default_exertion))
             };
             sqlx::query(
                 "INSERT INTO activity_slots (log_date, slot_index, activity_type_id, exertion, applied_exertion)
@@ -200,7 +206,7 @@ async fn write_activity_slot(
             .bind(log_date)
             .bind(slot_index)
             .bind(tid)
-            .bind(exertion)
+            .bind(stored_override)
             .bind(applied_exertion)
             .execute(&mut *tx)
             .await
@@ -368,6 +374,7 @@ pub struct ActivityTypeUsage {
     pub category_id: i64,
     pub default_energy_cost: Option<String>,
     pub default_exertion: i64,
+    pub archived: bool,
     pub entry_count: i64,
 }
 
@@ -376,7 +383,7 @@ pub async fn list_activity_types_with_usage(
     pool: State<'_, SqlitePool>,
 ) -> Result<Vec<ActivityTypeUsage>, String> {
     sqlx::query_as::<_, ActivityTypeUsage>(
-        "SELECT at.id, at.name, at.category_id, at.default_energy_cost, at.default_exertion, \
+        "SELECT at.id, at.name, at.category_id, at.default_energy_cost, at.default_exertion, at.archived, \
                 CAST(COUNT(DISTINCT al.log_date) AS INTEGER) AS entry_count \
          FROM activity_types at \
          LEFT JOIN activity_log al ON al.activity_type_id = at.id \
@@ -458,7 +465,7 @@ pub async fn create_activity_type(
     default_exertion: i64,
 ) -> Result<i64, String> {
     let name = clean_name(&name)?;
-    let default_exertion = valid_exertion(default_exertion)?;
+    let default_exertion = if is_sleep_name(&name) { 0 } else { valid_exertion(default_exertion)? };
     let default_energy_cost = legacy_cost(default_exertion);
     sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost, default_exertion) VALUES (?, ?, ?, ?)")
         .bind(&name).bind(category_id).bind(default_energy_cost).bind(default_exertion)
@@ -483,7 +490,7 @@ pub async fn update_activity_type(
     default_exertion: i64,
 ) -> Result<(), String> {
     let name = clean_name(&name)?;
-    let default_exertion = valid_exertion(default_exertion)?;
+    let default_exertion = if is_sleep_name(&name) { 0 } else { valid_exertion(default_exertion)? };
     let default_energy_cost = legacy_cost(default_exertion);
     sqlx::query("UPDATE activity_types SET name = ?, category_id = ?, default_energy_cost = ?, default_exertion = ? WHERE id = ?")
         .bind(&name).bind(category_id).bind(default_energy_cost).bind(default_exertion).bind(id)
@@ -494,6 +501,22 @@ pub async fn update_activity_type(
         } else {
             e.to_string()
         })?;
+    Ok(())
+}
+
+/// Hide an obsolete activity from new daily slot pickers while preserving all historical data.
+#[tauri::command]
+pub async fn set_activity_type_archived(
+    pool: State<'_, SqlitePool>,
+    id: i64,
+    archived: bool,
+) -> Result<(), String> {
+    sqlx::query("UPDATE activity_types SET archived = ? WHERE id = ?")
+        .bind(archived)
+        .bind(id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -621,5 +644,51 @@ mod tests {
         let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_fatigue_ratings")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(remaining.0, 1);
+    }
+
+    #[tokio::test]
+    async fn sleep_activity_uses_zero_exertion_and_adds_zero_load() {
+        let pool = pool().await;
+        let sleep: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Sleep'")
+            .fetch_one(&pool).await.unwrap();
+        // Move Sleep temporarily into a high-weight category to verify Sleep adds 0 load regardless of category weight.
+        let movement: (i64,) = sqlx::query_as("SELECT id FROM activity_categories WHERE name = 'Movement & outdoors'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("UPDATE activity_types SET category_id = ? WHERE id = ?")
+            .bind(movement.0).bind(sleep.0).execute(&pool).await.unwrap();
+
+        let entries = write_activity_slot(&pool, "2026-10-04", 0, Some(sleep.0), Some(4)).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].exertion, 0);
+
+        let load_sql = format!(
+            "SELECT CAST(COALESCE(SUM({load}), 0) AS REAL)
+             FROM activity_log al
+             JOIN activity_types at ON al.activity_type_id = at.id
+             JOIN activity_categories ac ON at.category_id = ac.id
+             WHERE al.log_date = '2026-10-04'",
+            load = crate::commands::pacing::load_expr()
+        );
+        let load: (f64,) = sqlx::query_as(&load_sql).fetch_one(&pool).await.unwrap();
+        assert!(load.0.abs() < 1e-9, "Sleep load should be 0, got {}", load.0);
+    }
+
+    #[tokio::test]
+    async fn archive_toggles_without_losing_logged_history() {
+        let pool = pool().await;
+        let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
+            .fetch_one(&pool).await.unwrap();
+        write_activity_slot(&pool, "2026-10-05", 12, Some(walking.0), None).await.unwrap();
+
+        sqlx::query("UPDATE activity_types SET archived = 1 WHERE id = ?")
+            .bind(walking.0).execute(&pool).await.unwrap();
+
+        let archived: (bool,) = sqlx::query_as("SELECT archived FROM activity_types WHERE id = ?")
+            .bind(walking.0).fetch_one(&pool).await.unwrap();
+        assert!(archived.0);
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE activity_type_id = ? AND log_date = '2026-10-05'")
+            .bind(walking.0).fetch_one(&pool).await.unwrap();
+        assert_eq!(count.0, 1);
     }
 }

@@ -196,6 +196,8 @@ pub struct ActivityCategory {
     /// Which load bucket this category feeds: "physical", "cognitive" or "sensory".
     /// Explicit since migration 20240623 — previously inferred from the name.
     pub load_group: String,
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]
@@ -204,9 +206,11 @@ pub struct ActivityType {
     pub name: String,
     pub category_id: i64,
     pub default_energy_cost: Option<String>,
-    /// 1 (very light) to 5 (very hard). Drives the default load for new entries.
+    /// 0 (no load, e.g. Sleep) or 1 (very light) to 5 (very hard). Drives the default load for new entries.
     #[serde(default = "default_exertion")]
     pub default_exertion: i64,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]

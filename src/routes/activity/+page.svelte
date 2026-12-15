@@ -88,7 +88,13 @@
     return 3;
   }
 
+  function isNoExertionType(actType: any | undefined): boolean {
+    if (!actType) return false;
+    return String(actType.name ?? '').trim().toLowerCase() === 'sleep' || Number(actType.default_exertion) === 0;
+  }
+
   function effectiveTypeExertion(actType: any | undefined): number {
+    if (isNoExertionType(actType)) return 0;
     const value = Number(actType?.default_exertion ?? legacyExertion(actType?.default_energy_cost));
     return Number.isFinite(value) ? Math.min(5, Math.max(1, Math.round(value))) : 3;
   }
@@ -100,12 +106,14 @@
   function slotEffectiveExertion(slotIdx: number): number | null {
     const typeId = slotMap[slotIdx];
     if (typeId == null) return null;
-    return slotExertion(slotIdx) ?? appliedMap[slotIdx] ?? effectiveTypeExertion(getType(typeId));
+    const actType = getType(typeId);
+    if (isNoExertionType(actType)) return 0;
+    return slotExertion(slotIdx) ?? appliedMap[slotIdx] ?? effectiveTypeExertion(actType);
   }
 
   function energyTier(actType: any | undefined, cat: any | undefined, applied: number | null): '' | 'tier-low' | 'tier-medium' | 'tier-high' | 'tier-sleep' {
     if (!actType) return '';
-    if (cat?.name?.toLowerCase().includes('sleep')) return 'tier-sleep';
+    if (cat?.name?.toLowerCase().includes('sleep') || isNoExertionType(actType)) return 'tier-sleep';
     const exertion = applied ?? effectiveTypeExertion(actType);
     if (exertion <= 2) return 'tier-low';
     if (exertion >= 4) return 'tier-high';
@@ -134,6 +142,10 @@
     { value: 3, label: '3 · Moderate' },
     { value: 4, label: '4 · Hard' },
     { value: 5, label: '5 · Very hard' },
+  ];
+  const MANAGE_EXERTIONS = [
+    { value: 0, label: '0 · No load' },
+    ...EXERTIONS,
   ];
 
   let newCatName = $state('');
@@ -426,17 +438,22 @@
     return run(() => invoke('delete_activity_type', { id }));
   }
 
+  function setArchived(id: number, archived: boolean) {
+    return run(() => invoke('set_activity_type_archived', { id, archived }));
+  }
+
   function usageFor(id: number): number {
     return typeUsage.find((u: any) => u.id === id)?.entry_count ?? 0;
   }
 
-  // Types grouped under their category, so the (long) list is scannable.
+  // Active types grouped under their category, so the daily picker and manage panel stay scannable.
   let typesByCategory = $derived(
     categories.map((c: any) => ({
       cat: c,
-      types: activityTypes.filter((t: any) => t.category_id === c.id),
+      types: activityTypes.filter((t: any) => t.category_id === c.id && !t.archived),
     }))
   );
+  let archivedTypes = $derived(activityTypes.filter((t: any) => t.archived));
 
   function goDay(d: string) { flushPendingFatigueSaves(); selectedDate = d; pushDate(selectedDate); loadDayActivities(); loadExposures(); loadNotes(); }
   function prevDay() { goDay(shiftISO(selectedDate, -1)); }
@@ -628,7 +645,9 @@
     const byKey = new Map<string, any>();
     for (const entry of entries) {
       const t = getType(entry.activity_type_id);
-      const exertion = Number(entry.exertion ?? t?.default_exertion ?? legacyExertion(entry.energy_cost ?? t?.default_energy_cost));
+      const exertion = isNoExertionType(t)
+        ? 0
+        : Number(entry.exertion ?? t?.default_exertion ?? legacyExertion(entry.energy_cost ?? t?.default_energy_cost));
       const key = `${entry.activity_type_id}:${exertion}`;
       const current = byKey.get(key) ?? { ...entry, exertion, duration_hours: 0 };
       current.duration_hours += Number(entry.duration_hours) || 0;
@@ -675,10 +694,15 @@
             </optgroup>
           {/if}
         {/each}
+        {#if actType?.archived}
+          <optgroup label="Archived">
+            <option value={String(actType.id)}>{actType.name} (archived)</option>
+          </optgroup>
+        {/if}
       </select>
       <span class="slot-chevron">▾</span>
     </div>
-    {#if typeId != null}
+    {#if typeId != null && !isNoExertionType(actType)}
       <select
         class="slot-exertion"
         value={slotExertion(slotIdx) ?? ''}
@@ -686,7 +710,7 @@
         aria-label="Exertion for {actType?.name ?? 'activity'} at {slotLabel(slotIdx)}"
         title="Exertion: Auto uses the activity default ({defaultExertion}); 1 = very light, 5 = very hard"
       >
-        <option value="">{slotExertion(slotIdx) == null ? `Auto · ${effectiveExertion}` : `Use default · ${defaultExertion}`}</option>
+        <option value="">{slotExertion(slotIdx) == null ? `Auto · ${effectiveExertion}` : `Default · ${defaultExertion}`}</option>
         {#each EXERTIONS as level}<option value={level.value}>{level.value} · {level.label.split(' · ')[1]}</option>{/each}
       </select>
     {/if}
@@ -911,16 +935,21 @@
           {#each dayTotals as e (`${e.activity_type_id}:${e.exertion}`)}
             {@const t = getType(e.activity_type_id)}
             {@const c = getCategory(t?.category_id)}
-            <span class="day-total-chip" title="Exertion {e.exertion} of 5">
+            {@const noLoad = e.exertion === 0 || isNoExertionType(t)}
+            <span class="day-total-chip" title={noLoad ? 'Sleep adds no exertion load' : `Exertion ${e.exertion} of 5`}>
               <span class="chip-dot" style:background={loadGroupColor(c?.load_group)}></span>
-              {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h · {e.exertion}/5</strong>
+              {#if noLoad}
+                {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h</strong>
+              {:else}
+                {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h · {e.exertion}/5</strong>
+              {/if}
             </span>
           {/each}
         </div>
       {/if}
       <div class="load-note">
         Load = hours &times; the category's energy weight &times; exertion factor
-        (1:&nbsp;0.5, 2:&nbsp;0.7, 3:&nbsp;1.0, 4:&nbsp;1.5, 5:&nbsp;2.0). Override an individual 30-minute slot beside the activity;
+        (1:&nbsp;0.5, 2:&nbsp;0.7, 3:&nbsp;1.0, 4:&nbsp;1.5, 5:&nbsp;2.0; Sleep adds 0). Override an individual 30-minute slot beside the activity;
         auto uses the activity default. The same figures drive the <a href="/pacing">Pacing</a> charts.
       </div>
     </div>
@@ -1119,36 +1148,71 @@
       <div class="manage-section">
         <div class="section-heading">Activities</div>
         <div class="section-note">
-          Default exertion is applied when an activity is first logged. Individual slots can be overridden without changing history.
-          Days already logged keep the exertion stored on them, so retuning a default won't rewrite history. An activity that
-          appears on any logged day can't be deleted until those entries are cleared.
+          Default exertion is applied when an activity is first logged (Sleep is always 0 and adds no load). Individual slots can be
+          overridden without changing history, and days already logged keep the exertion stored on them. Archive obsolete activities to
+          hide them from daily entry without losing historical data.
         </div>
         <div class="grid-head type-grid">
-          <span>Name</span><span>Category</span><span>Default exertion</span><span>Logged</span><span></span>
+          <span>Name</span><span>Category</span><span>Default exertion</span><span>Logged</span><span></span><span></span>
         </div>
         {#each typesByCategory as group (group.cat.id)}
           {#if group.types.length}
             <div class="group-label">{group.cat.name}</div>
             {#each group.types as t (t.id)}
               {@const used = usageFor(t.id)}
+              {@const sleepLocked = String(t.name ?? '').trim().toLowerCase() === 'sleep'}
               <div class="grid-row type-grid">
                 <input class="cell-input" bind:value={t.name} onchange={() => saveType(t)} aria-label="Activity name" />
                 <select class="cell-input" bind:value={t.category_id} onchange={() => saveType(t)} aria-label="Category">
                   {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
                 </select>
-                <select class="cell-input" bind:value={t.default_exertion} onchange={() => saveType(t)} aria-label="Default exertion">
-                  {#each EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
+                <select
+                  class="cell-input"
+                  bind:value={t.default_exertion}
+                  onchange={() => saveType(t)}
+                  disabled={sleepLocked}
+                  title={sleepLocked ? 'Sleep is always 0 (adds no load)' : 'Default exertion for new entries'}
+                  aria-label="Default exertion"
+                >
+                  {#each MANAGE_EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
                 </select>
                 <span class="used-count">{used || '\u2014'}</span>
+                <button
+                  class="archive-btn"
+                  onclick={() => setArchived(t.id, true)}
+                  title="Hide from daily picker while keeping logged history"
+                >Archive</button>
                 <button class="del-btn" onclick={() => removeType(t.id)} disabled={used > 0}
                   aria-label="Delete activity"
-                  title={used > 0 ? `Logged on ${used} day${used === 1 ? '' : 's'} - clear those first` : 'Delete activity'}>
+                  title={used > 0 ? `Logged on ${used} day${used === 1 ? '' : 's'} - archive it instead, or clear those entries first` : 'Delete activity'}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
                 </button>
               </div>
             {/each}
           {/if}
         {/each}
+        {#if archivedTypes.length}
+          <div class="group-label archived-group">Archived (hidden from daily picker)</div>
+          {#each archivedTypes as t (t.id)}
+            {@const used = usageFor(t.id)}
+            <div class="grid-row type-grid archived-row">
+              <input class="cell-input" bind:value={t.name} onchange={() => saveType(t)} aria-label="Archived activity name" />
+              <select class="cell-input" bind:value={t.category_id} onchange={() => saveType(t)} aria-label="Category">
+                {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
+              </select>
+              <select class="cell-input" bind:value={t.default_exertion} onchange={() => saveType(t)} aria-label="Default exertion">
+                {#each MANAGE_EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
+              </select>
+              <span class="used-count">{used || '\u2014'}</span>
+              <button class="archive-btn restore" onclick={() => setArchived(t.id, false)}>Restore</button>
+              <button class="del-btn" onclick={() => removeType(t.id)} disabled={used > 0}
+                aria-label="Delete activity"
+                title={used > 0 ? `Logged on ${used} day${used === 1 ? '' : 's'} - clear those first` : 'Delete activity'}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+              </button>
+            </div>
+          {/each}
+        {/if}
         <div class="grid-row type-grid add">
           <input class="cell-input" placeholder="New activity&hellip;" bind:value={newTypeName} />
           <select class="cell-input" bind:value={newTypeCatId} aria-label="Category">
@@ -1156,8 +1220,9 @@
             {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
           </select>
           <select class="cell-input" bind:value={newTypeExertion} aria-label="Default exertion">
-            {#each EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
+            {#each MANAGE_EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
           </select>
+          <span></span>
           <span></span>
           <button class="add-mini" onclick={addType} disabled={!newTypeName.trim() || newTypeCatId == null}>Add</button>
         </div>
@@ -1218,7 +1283,7 @@
   .slot-select:hover, .slot-select:focus { background:rgba(255,255,255,.55); border-color:var(--border); outline:none; }
   :global(.dark) .slot-select:hover, :global(.dark) .slot-select:focus { background:rgba(255,255,255,.06); }
   .slot-chevron { position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:10px; }
-  .slot-exertion { width:88px; flex:0 0 auto; background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--tp); font-size:12px; padding:6px 7px; }
+  .slot-exertion { width:128px; flex:0 0 auto; background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--tp); font-size:12px; padding:6px 8px; cursor:pointer; }
   .slot-exertion:focus { outline:2px solid color-mix(in srgb, var(--accent) 35%, transparent); border-color:var(--accent); }
   .slot-actions { width:56px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:2px; }
   .slot-btn { width:26px; height:26px; border-radius:7px; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
@@ -1292,13 +1357,18 @@
   .section-note { font-size:12px; color:var(--tm); line-height:1.55; margin:3px 0 12px; max-width:78ch; }
 
   .cat-grid { grid-template-columns:1fr 130px 165px 34px; }
-  .type-grid { grid-template-columns:1fr 180px 150px 56px 34px; }
+  .type-grid { grid-template-columns:1fr 180px 150px 56px 72px 34px; }
   .grid-head, .grid-row { display:grid; gap:10px; align-items:center; }
   .grid-head { padding:0 0 6px; }
   .grid-head span { font-size:10px; letter-spacing:.05em; text-transform:uppercase; font-weight:800; color:var(--tm); }
   .grid-row { padding:4px 0; }
   .grid-row.add { margin-top:8px; padding-top:12px; border-top:1px solid var(--border); }
   .group-label { font-size:11px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--ts); margin:14px 0 4px; }
+  .group-label.archived-group { color:var(--tm); margin-top:20px; }
+  .grid-row.archived-row { opacity:.72; }
+  .archive-btn { background:transparent; border:1px solid var(--border); border-radius:8px; padding:6px 8px; font-size:11.5px; font-weight:600; color:var(--ts); cursor:pointer; font-family:inherit; }
+  .archive-btn:hover { background:var(--inset); color:var(--tp); }
+  .archive-btn.restore { color:var(--accent-fg); border-color:var(--accent-soft); background:var(--accent-soft); }
   .cell-input { width:100%; background:var(--inset); border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:13px; color:var(--tp); font-family:inherit; }
   .cell-input.num { text-align:right; font-variant-numeric:tabular-nums; }
   select.cell-input { cursor:pointer; }

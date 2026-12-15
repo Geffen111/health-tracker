@@ -248,13 +248,17 @@ async fn import_activity_row(pool: &SqlitePool, row: &[Data]) -> Result<(), Stri
     .map_err(|e| format!("Activity lookup: {}", e))?;
 
     if let Some((type_id, default_exertion)) = activity_type {
-        let exertion = match energy_cost.as_deref().map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("low") => 2,
-            Some("high") => 5,
-            Some("medium") | None => default_exertion,
-            _ => default_exertion,
+        let exertion = if activity_name.trim().eq_ignore_ascii_case("sleep") || default_exertion == 0 {
+            0
+        } else {
+            match energy_cost.as_deref().map(|v| v.to_ascii_lowercase()).as_deref() {
+                Some("low") => 2,
+                Some("high") => 5,
+                Some("medium") | None => default_exertion,
+                _ => default_exertion,
+            }
         };
-        let normalized_cost = match exertion { 1 | 2 => "Low", 3 => "Medium", _ => "High" };
+        let normalized_cost = match exertion { 0 | 1 | 2 => "Low", 3 => "Medium", _ => "High" };
         let _ = sqlx::query(
             "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion)
              VALUES (?, ?, ?, ?, ?)"

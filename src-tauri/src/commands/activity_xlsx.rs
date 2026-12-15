@@ -90,8 +90,11 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn exertion_style(category_name: &str, exertion: i64) -> u8 {
-    if category_name.to_lowercase().contains("sleep") {
+fn exertion_style(category_name: &str, activity_name: &str, exertion: i64) -> u8 {
+    if exertion == 0
+        || activity_name.trim().eq_ignore_ascii_case("sleep")
+        || category_name.to_lowercase().contains("sleep")
+    {
         return ST_SLEEP;
     }
     match exertion {
@@ -103,6 +106,7 @@ fn exertion_style(category_name: &str, exertion: i64) -> u8 {
 
 fn exertion_factor(exertion: i64) -> f64 {
     match exertion {
+        0 => 0.0,
         1 => 0.5,
         2 => 0.7,
         3 => 1.0,
@@ -317,9 +321,11 @@ pub(crate) async fn build_activity_xlsx_bytes(
     let slot_rows: Vec<RangeSlotRow> = sqlx::query_as(
         "SELECT s.log_date, s.slot_index, at.name AS activity_name,
                 ac.name AS category_name,
-                COALESCE(s.applied_exertion, s.exertion, at.default_exertion,
-                  CASE LOWER(COALESCE(at.default_energy_cost, 'Medium'))
-                    WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END) AS exertion,
+                CASE WHEN LOWER(TRIM(at.name)) = 'sleep' THEN 0
+                     ELSE COALESCE(s.applied_exertion, s.exertion, at.default_exertion,
+                       CASE LOWER(COALESCE(at.default_energy_cost, 'Medium'))
+                         WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END)
+                END AS exertion,
                 ac.energy_weight
          FROM activity_slots s
          JOIN activity_types at ON at.id = s.activity_type_id
@@ -355,7 +361,7 @@ pub(crate) async fn build_activity_xlsx_bytes(
         if r.slot_index >= 46 {
             has_late = true;
         }
-        let style = exertion_style(&r.category_name, r.exertion);
+        let style = exertion_style(&r.category_name, &r.activity_name, r.exertion);
         let load = 0.5 * r.energy_weight.unwrap_or(1.0) * exertion_factor(r.exertion);
         slots.insert(
             (r.log_date, r.slot_index),
@@ -559,21 +565,24 @@ mod tests {
 
     #[test]
     fn sleep_category_stays_white_and_energy_levels_map_correctly() {
-        assert_eq!(exertion_style("Sleep", 1), ST_SLEEP);
-        assert_eq!(exertion_style("Sleep / Rest", 5), ST_SLEEP);
-        assert_eq!(exertion_style("Screen / Sedentary", 1), ST_LOW);
-        assert_eq!(exertion_style("Domestic", 3), ST_MED);
-        assert_eq!(exertion_style("Physical / Active", 5), ST_HIGH);
+        assert_eq!(exertion_style("Sleep", "Nap", 1), ST_SLEEP);
+        assert_eq!(exertion_style("Sleep & rest", "Dozing/Resting/Nothing", 5), ST_SLEEP);
+        assert_eq!(exertion_style("Movement & outdoors", "Sleep", 3), ST_SLEEP);
+        assert_eq!(exertion_style("Movement & outdoors", "Rest", 0), ST_SLEEP);
+        assert_eq!(exertion_style("Screen / Sedentary", "TV", 1), ST_LOW);
+        assert_eq!(exertion_style("Domestic", "Cooking", 3), ST_MED);
+        assert_eq!(exertion_style("Physical / Active", "Walking", 5), ST_HIGH);
+        assert!((exertion_factor(0) - 0.0).abs() < 1e-9);
     }
 
     #[tokio::test]
     async fn generated_xlsx_round_trips_through_calamine_with_days_and_fatigue() {
         let pool = pool().await;
-        sqlx::query("INSERT INTO activity_categories (name, energy_weight, load_group) VALUES ('Sleep', 0.0, 'sensory')")
+        sqlx::query("INSERT OR IGNORE INTO activity_categories (name, energy_weight, load_group) VALUES ('Sleep', 0.0, 'sensory')")
             .execute(&pool).await.unwrap();
         let sleep_cat: (i64,) = sqlx::query_as("SELECT id FROM activity_categories WHERE name = 'Sleep'")
             .fetch_one(&pool).await.unwrap();
-        sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost) VALUES ('Nap', ?, 'Low')")
+        sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost, default_exertion) VALUES ('Nap', ?, 'Low', 0)")
             .bind(sleep_cat.0).execute(&pool).await.unwrap();
 
         let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")

@@ -102,16 +102,16 @@ async fn aggregate(pool: &SqlitePool, start: &str, end: &str) -> Result<Aggregat
     .bind(start).bind(end)
     .fetch_one(pool).await.map_err(|e| format!("DB error day counts: {}", e))?;
 
-    let exertion: (f64, f64) = sqlx::query_as(
+    let exertion_sql = format!(
         "SELECT CAST(COALESCE(SUM(al.duration_hours), 0) AS REAL),
-                CAST(COALESCE(SUM(CASE WHEN COALESCE(al.exertion, at.default_exertion,
-                     CASE LOWER(COALESCE(al.energy_cost, at.default_energy_cost, 'Medium'))
-                       WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END) >= 4
+                CAST(COALESCE(SUM(CASE WHEN {eff} >= 4
                      THEN al.duration_hours END), 0) AS REAL)
          FROM activity_log al
          JOIN activity_types at ON al.activity_type_id = at.id
          WHERE al.log_date >= ? AND al.log_date <= ?",
-    )
+        eff = crate::commands::pacing::EFFECTIVE_EXERTION_EXPR,
+    );
+    let exertion: (f64, f64) = sqlx::query_as(&exertion_sql)
     .bind(start).bind(end)
     .fetch_one(pool).await.map_err(|e| format!("DB error exertion: {}", e))?;
 
