@@ -3,7 +3,7 @@
   import { onMount, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { dateHref } from '$lib/dateParam';
-  import { formatDate, todayISO, shiftISO, fatigueBand } from '$lib/formatDate';
+  import { formatDate, formatDateShort, todayISO, shiftISO, fatigueBand } from '$lib/formatDate';
   import Chart from '$lib/Chart.svelte';
   import { recallView, rememberView, oneOf } from '$lib/viewState';
   import { weekly, runPendingWeekly } from '$lib/stores/weekly.svelte';
@@ -131,6 +131,14 @@
     return bpHistory.find((b: any) => b.log_date === yday)
       ?? [...bpHistory].sort((a: any, b: any) => b.log_date.localeCompare(a.log_date))[0]
       ?? null;
+  });
+  let bpTileLabel = $derived.by(() => {
+    if (!yesterdayBp) return 'BP · yday';
+    const today = todayISO();
+    const yday = shiftISO(today, -1);
+    if (yesterdayBp.log_date === yday) return 'BP · yday';
+    if (yesterdayBp.log_date === today) return 'BP · today';
+    return `BP · ${formatDateShort(yesterdayBp.log_date)}`;
   });
   // The headline is today's LOGGED fatigue, not a prediction — the PEM risk model was
   // retired in migration 20240622 after measuring no better than a constant.
@@ -654,7 +662,7 @@
           <div class="mini-value">{steps != null ? Number(steps).toLocaleString() : '—'}</div>
         </div>
         <div class="mini-inset">
-          <div class="mini-label">BP · yday</div>
+          <div class="mini-label">{bpTileLabel}</div>
           <div class="mini-value">{yesterdayBp?.avg_systolic != null ? `${Math.round(yesterdayBp.avg_systolic)}/${Math.round(yesterdayBp.avg_diastolic)}` : '—'}<span class="mini-unit"> mmHg</span></div>
         </div>
       </div>
