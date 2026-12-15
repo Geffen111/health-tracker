@@ -1,5 +1,5 @@
 //! Export a date range of the 30-minute Activity schedule to a colour-coded `.xlsx`
-//! workbook, one day per column, retaining Low / Medium / High energy-cost row colours
+//! workbook, one day per column, retaining Light / Moderate / Hard exertion row colours
 //! (with the Sleep category left white) and inserted Fatigue Rating rows.
 //!
 //! Built directly as a standard OpenXML ZIP archive (PKZIP 2.0 Stored) so no extra
@@ -28,7 +28,7 @@ struct RangeSlotRow {
     slot_index: i64,
     activity_name: String,
     category_name: String,
-    energy_cost: Option<String>,
+    exertion: i64,
     energy_weight: Option<f64>,
 }
 
@@ -90,21 +90,24 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn energy_style(category_name: &str, energy_cost: Option<&str>) -> u8 {
+fn exertion_style(category_name: &str, exertion: i64) -> u8 {
     if category_name.to_lowercase().contains("sleep") {
         return ST_SLEEP;
     }
-    match energy_cost.unwrap_or("Medium") {
-        "Low" => ST_LOW,
-        "High" => ST_HIGH,
+    match exertion {
+        1 | 2 => ST_LOW,
+        4 | 5 => ST_HIGH,
         _ => ST_MED,
     }
 }
 
-fn energy_factor(energy_cost: Option<&str>) -> f64 {
-    match energy_cost.unwrap_or("Medium") {
-        "Low" => 0.7,
-        "High" => 2.0,
+fn exertion_factor(exertion: i64) -> f64 {
+    match exertion {
+        1 => 0.5,
+        2 => 0.7,
+        3 => 1.0,
+        4 => 1.5,
+        5 => 2.0,
         _ => 1.0,
     }
 }
@@ -313,7 +316,10 @@ pub(crate) async fn build_activity_xlsx_bytes(
 
     let slot_rows: Vec<RangeSlotRow> = sqlx::query_as(
         "SELECT s.log_date, s.slot_index, at.name AS activity_name,
-                ac.name AS category_name, at.default_energy_cost AS energy_cost,
+                ac.name AS category_name,
+                COALESCE(s.applied_exertion, s.exertion, at.default_exertion,
+                  CASE LOWER(COALESCE(at.default_energy_cost, 'Medium'))
+                    WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END) AS exertion,
                 ac.energy_weight
          FROM activity_slots s
          JOIN activity_types at ON at.id = s.activity_type_id
@@ -349,8 +355,8 @@ pub(crate) async fn build_activity_xlsx_bytes(
         if r.slot_index >= 46 {
             has_late = true;
         }
-        let style = energy_style(&r.category_name, r.energy_cost.as_deref());
-        let load = 0.5 * r.energy_weight.unwrap_or(1.0) * energy_factor(r.energy_cost.as_deref());
+        let style = exertion_style(&r.category_name, r.exertion);
+        let load = 0.5 * r.energy_weight.unwrap_or(1.0) * exertion_factor(r.exertion);
         slots.insert(
             (r.log_date, r.slot_index),
             SlotCell { name: r.activity_name, style, load },
@@ -553,11 +559,11 @@ mod tests {
 
     #[test]
     fn sleep_category_stays_white_and_energy_levels_map_correctly() {
-        assert_eq!(energy_style("Sleep", Some("Low")), ST_SLEEP);
-        assert_eq!(energy_style("Sleep / Rest", Some("High")), ST_SLEEP);
-        assert_eq!(energy_style("Screen / Sedentary", Some("Low")), ST_LOW);
-        assert_eq!(energy_style("Domestic", Some("Medium")), ST_MED);
-        assert_eq!(energy_style("Physical / Active", Some("High")), ST_HIGH);
+        assert_eq!(exertion_style("Sleep", 1), ST_SLEEP);
+        assert_eq!(exertion_style("Sleep / Rest", 5), ST_SLEEP);
+        assert_eq!(exertion_style("Screen / Sedentary", 1), ST_LOW);
+        assert_eq!(exertion_style("Domestic", 3), ST_MED);
+        assert_eq!(exertion_style("Physical / Active", 5), ST_HIGH);
     }
 
     #[tokio::test]

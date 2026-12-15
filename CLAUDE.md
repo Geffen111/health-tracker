@@ -56,11 +56,15 @@ import via calamine). Register new commands in `src-tauri/src/lib.rs`.
   link from one page to another lands on the same day. Link across with `dateHref()`.
   The date between the arrows is a `<DayPicker onpick={goDay}>` (opens a calendar); each page
   has one `goDay(date)` that the arrows and the picker both go through.
-- **Activity load has one definition, in two places.** `LOAD_EXPR`/`BUCKET_EXPR` in
+- **Activity load has one definition, in two places.** `LOAD_EXPR`/`load_expr()`/`BUCKET_EXPR` in
   `commands/pacing.rs` and `computeDayLoad` in `src/lib/load.ts` must stay in step:
-  hours x `activity_categories.energy_weight` x energy-cost factor (Low 0.7 / Medium 1.0 /
-  High 2.0), bucketed by the category's `load_group` column. Never re-derive the bucket from
-  the category name — that was the old bug (migration 20240623).
+  hours x `activity_categories.energy_weight` x the effective 1–5 exertion factor
+  (1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0), bucketed by the category's `load_group` column. The
+  effective exertion is `activity_log.exertion`; slot-based days take it from
+  `activity_slots.applied_exertion` (a snapshot of the override or type default when the slot
+  was last written). Legacy
+  Low/Medium/High maps to 2/3/5 only for migrations/imports; new code reads exertion. Never
+  re-derive the bucket from the category name.
 - **Nothing predicts forward.** The PEM risk model and its next-day fatigue estimate were
   removed in migration 20240622 after measuring no better than a constant (see PLAN.md).
   Exertion has no measurable correlation with the next day's fatigue in this log, and low

@@ -44,13 +44,14 @@ blood_pressure(id, log_date, reading_num, time_taken, systolic INTEGER, diastoli
   - multiple readings per day (reading_num). A "deleted" reading has notes='DELETED' and null systolic/diastolic.
 
 activity_categories(id, name, energy_weight REAL)   -- e.g. 'Physical / Active', 'Screen / Sedentary'
-activity_types(id, name, category_id, default_energy_cost TEXT 'Low'|'Medium'|'High')
-activity_log(id, log_date, activity_type_id, duration_hours REAL, energy_cost, notes)
+activity_types(id, name, category_id, default_energy_cost TEXT 'Low'|'Medium'|'High', default_exertion INTEGER 1-5)
+activity_log(id, log_date, activity_type_id, duration_hours REAL, energy_cost, exertion INTEGER 1-5, notes)
   - join activity_log.activity_type_id = activity_types.id = activity_categories.id for names/categories.
   - "activity load" = duration_hours * activity_categories.energy_weight *
-    (energy_cost 'Low'=0.7, 'Medium'=1.0, 'High'=2.0). There is no stored risk score or crash
+    (effective exertion factor: 1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0), using activity_log.exertion when set and otherwise the type default. There is no stored risk score or crash
     prediction: PEM = post-exertional malaise, but this log holds only what was observed.
-activity_slots(log_date, slot_index INTEGER 0..47, activity_type_id)
+activity_slots(log_date, slot_index INTEGER 0..47, activity_type_id, exertion INTEGER 1-5 nullable, applied_exertion INTEGER 1-5 NOT NULL)
+  -- exertion is the optional user override; applied_exertion is the value actually used and snapshotted at write time.
   - optional 30-minute time-of-day blocks (slot_index 0 = 00:00-00:30, 12 = 06:00-06:30, ..., 47 = 23:30-24:00). Their totals are already rolled up into activity_log (0.5 h per slot), so use activity_log for daily hours/load and activity_slots only for time-of-day questions.
 activity_fatigue_ratings(log_date, slot_index INTEGER 0..47, rating REAL)
   - optional intraday fatigue ratings (0.0-10.0) anchored to a 30-minute time slot on the Activity page (distinct from daily_logs.fatigue_rating).

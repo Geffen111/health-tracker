@@ -104,7 +104,9 @@ async fn aggregate(pool: &SqlitePool, start: &str, end: &str) -> Result<Aggregat
 
     let exertion: (f64, f64) = sqlx::query_as(
         "SELECT CAST(COALESCE(SUM(al.duration_hours), 0) AS REAL),
-                CAST(COALESCE(SUM(CASE WHEN COALESCE(al.energy_cost, at.default_energy_cost) = 'High'
+                CAST(COALESCE(SUM(CASE WHEN COALESCE(al.exertion, at.default_exertion,
+                     CASE LOWER(COALESCE(al.energy_cost, at.default_energy_cost, 'Medium'))
+                       WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END) >= 4
                      THEN al.duration_hours END), 0) AS REAL)
          FROM activity_log al
          JOIN activity_types at ON al.activity_type_id = at.id

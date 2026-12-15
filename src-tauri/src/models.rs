@@ -186,6 +186,8 @@ pub struct BloodPressure {
 
 // ── Activity ──
 
+fn default_exertion() -> i64 { 3 }
+
 #[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct ActivityCategory {
     pub id: i64,
@@ -202,6 +204,9 @@ pub struct ActivityType {
     pub name: String,
     pub category_id: i64,
     pub default_energy_cost: Option<String>,
+    /// 1 (very light) to 5 (very hard). Drives the default load for new entries.
+    #[serde(default = "default_exertion")]
+    pub default_exertion: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]
@@ -211,6 +216,9 @@ pub struct ActivityEntry {
     pub activity_type_id: i64,
     pub duration_hours: f64,
     pub energy_cost: Option<String>,
+    /// Effective exertion for this row (1-5), already resolved from the slot or type default.
+    #[serde(default = "default_exertion")]
+    pub exertion: i64,
     pub notes: Option<String>,
 }
 
@@ -220,6 +228,9 @@ pub struct ActivitySlot {
     pub log_date: String,
     pub slot_index: i64,
     pub activity_type_id: i64,
+    /// Optional per-slot override. NULL means use the activity type's default.
+    pub exertion: Option<i64>,
+    pub applied_exertion: Option<i64>,
 }
 
 /// An intraday fatigue rating (0.0–10.0) anchored to a 30-minute slot on the Activity page.

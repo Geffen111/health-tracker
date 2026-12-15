@@ -1,9 +1,17 @@
 // Per-category activity load for a day: duration × category energy weight ×
-// energy-cost factor. A category's `load_group` says which bucket it feeds
+// 1–5 exertion factor. A category's `load_group` says which bucket it feeds
 // ('physical' | 'cognitive' | 'sensory'); it is stored per category and edited on the
-// Activity page, so this no longer guesses from the category name.
-// Kept in step with `LOAD_EXPR`/`BUCKET_EXPR` in src-tauri/src/commands/pacing.rs so a
-// day reads the same on the Activity page as it does in the Pacing charts.
+// Activity page. Kept in step with `LOAD_EXPR`/`BUCKET_EXPR` in pacing.rs.
+const EXERTION_FACTORS = [0, 0.5, 0.7, 1.0, 1.5, 2.0];
+export function exertionFactor(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? EXERTION_FACTORS[Math.min(5, Math.max(1, Math.round(n)))] : EXERTION_FACTORS[3];
+}
+
+function legacyExertion(value: unknown): number {
+  const cost = String(value ?? 'Medium').toLowerCase();
+  return cost === 'low' ? 2 : cost === 'high' ? 5 : 3;
+}
 
 export interface DayLoad {
   phys: number;
@@ -19,10 +27,9 @@ export function computeDayLoad(entries: any[], activityTypes: any[], categories:
     if (!type) continue;
     const cat = categories.find((c: any) => c.id === type.category_id);
     if (!cat) continue;
-    // Older rows predate the auto-filled energy cost, so fall back to the type's default.
-    const cost = entry.energy_cost ?? type.default_energy_cost;
-    const weight = cost === 'Low' ? 0.7 : cost === 'High' ? 2.0 : 1.0;
-    const v = entry.duration_hours * (cat.energy_weight ?? 1) * weight;
+    // Older rows predating the exertion migration fall back to the stored low/medium/high cost.
+    const exertion = Number(entry.exertion ?? type.default_exertion ?? legacyExertion(entry.energy_cost ?? type.default_energy_cost));
+    const v = entry.duration_hours * (cat.energy_weight ?? 1) * exertionFactor(exertion);
     if (cat.load_group === 'physical') phys += v;
     else if (cat.load_group === 'cognitive') cog += v;
     else sens += v;

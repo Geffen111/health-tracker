@@ -239,20 +239,27 @@ async fn import_activity_row(pool: &SqlitePool, row: &[Data]) -> Result<(), Stri
     let duration = row.get(2).and_then(|c| c.get_float()).unwrap_or(0.0);
     let energy_cost = cell_string(row.get(4));
 
-    let activity_type: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM activity_types WHERE name = ?"
+    let activity_type: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT id, default_exertion FROM activity_types WHERE name = ?"
     )
     .bind(&activity_name)
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("Activity lookup: {}", e))?;
 
-    if let Some((type_id,)) = activity_type {
+    if let Some((type_id, default_exertion)) = activity_type {
+        let exertion = match energy_cost.as_deref().map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("low") => 2,
+            Some("high") => 5,
+            Some("medium") | None => default_exertion,
+            _ => default_exertion,
+        };
+        let normalized_cost = match exertion { 1 | 2 => "Low", 3 => "Medium", _ => "High" };
         let _ = sqlx::query(
-            "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost)
-             VALUES (?, ?, ?, ?)"
+            "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion)
+             VALUES (?, ?, ?, ?, ?)"
         )
-        .bind(&date_str).bind(type_id).bind(duration).bind(&energy_cost)
+        .bind(&date_str).bind(type_id).bind(duration).bind(normalized_cost).bind(exertion)
         .execute(pool).await;
     }
 

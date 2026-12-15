@@ -24,6 +24,9 @@
   const NIGHT_SLOTS = [46, 47, ...Array.from({ length: 12 }, (_, i) => i)]; // 11:00 PM, 11:30 PM, 12:00 AM .. 5:30 AM
   const FATIGUE_OPTION = '__fatigue__';
   let slotMap = $state<Record<number, number>>({});
+  // Optional per-slot override; absent means use the activity type's default.
+  let appliedMap = $state<Record<number, number>>({});
+  let exertionMap = $state<Record<number, number>>({});
   // Inserted Fatigue Rating rows anchored to a slot_index (does not take up a timeslot).
   let fatigueMap = $state<Record<number, string>>({});
   let showOvernight = $state(false);
@@ -78,11 +81,34 @@
     return 'var(--amber)';
   }
 
-  function energyTier(actType: any | undefined, cat: any | undefined): '' | 'tier-low' | 'tier-medium' | 'tier-high' | 'tier-sleep' {
+  function legacyExertion(cost: unknown): number {
+    const value = String(cost ?? 'Medium').toLowerCase();
+    if (value === 'low') return 2;
+    if (value === 'high') return 5;
+    return 3;
+  }
+
+  function effectiveTypeExertion(actType: any | undefined): number {
+    const value = Number(actType?.default_exertion ?? legacyExertion(actType?.default_energy_cost));
+    return Number.isFinite(value) ? Math.min(5, Math.max(1, Math.round(value))) : 3;
+  }
+
+  function slotExertion(slotIdx: number): number | null {
+    return exertionMap[slotIdx] ?? null;
+  }
+
+  function slotEffectiveExertion(slotIdx: number): number | null {
+    const typeId = slotMap[slotIdx];
+    if (typeId == null) return null;
+    return slotExertion(slotIdx) ?? appliedMap[slotIdx] ?? effectiveTypeExertion(getType(typeId));
+  }
+
+  function energyTier(actType: any | undefined, cat: any | undefined, applied: number | null): '' | 'tier-low' | 'tier-medium' | 'tier-high' | 'tier-sleep' {
     if (!actType) return '';
     if (cat?.name?.toLowerCase().includes('sleep')) return 'tier-sleep';
-    if (actType.default_energy_cost === 'Low') return 'tier-low';
-    if (actType.default_energy_cost === 'High') return 'tier-high';
+    const exertion = applied ?? effectiveTypeExertion(actType);
+    if (exertion <= 2) return 'tier-low';
+    if (exertion >= 4) return 'tier-high';
     return 'tier-medium';
   }
 
@@ -102,14 +128,20 @@
     { value: 'cognitive', label: 'Cognitive' },
     { value: 'sensory',   label: 'Sensory / social' },
   ];
-  const ENERGY_COSTS = ['Low', 'Medium', 'High'];
+  const EXERTIONS = [
+    { value: 1, label: '1 · Very light' },
+    { value: 2, label: '2 · Light' },
+    { value: 3, label: '3 · Moderate' },
+    { value: 4, label: '4 · Hard' },
+    { value: 5, label: '5 · Very hard' },
+  ];
 
   let newCatName = $state('');
   let newCatWeight = $state('1.0');
   let newCatGroup = $state('physical');
   let newTypeName = $state('');
   let newTypeCatId = $state<number | null>(null);
-  let newTypeCost = $state('Medium');
+  let newTypeExertion = $state(3);
 
   onMount(async () => {
     try {
@@ -133,7 +165,7 @@
     const date = selectedDate;
     const [dayEntries, daySlots, dayFatigues] = await Promise.all([
       invoke<any[]>('get_activities_for_date', { date }),
-      invoke<{ log_date: string; slot_index: number; activity_type_id: number }[]>('get_activity_slots_for_date', { date }),
+      invoke<{ log_date: string; slot_index: number; activity_type_id: number; exertion?: number | null; applied_exertion?: number | null }[]>('get_activity_slots_for_date', { date }),
       invoke<{ log_date: string; slot_index: number; rating: number }[]>('get_activity_fatigue_for_date', { date }),
     ]);
     if (date !== selectedDate) return;
@@ -141,6 +173,13 @@
     const map: Record<number, number> = {};
     for (const s of daySlots) map[s.slot_index] = s.activity_type_id;
     slotMap = map;
+    const eMap: Record<number, number> = {};
+    for (const slot of daySlots) {
+      const value = Number(slot.exertion);
+      if (Number.isInteger(value) && value >= 1 && value <= 5) eMap[slot.slot_index] = value;
+    }
+    exertionMap = eMap;
+    appliedMap = Object.fromEntries(daySlots.filter(s => s.applied_exertion != null).map(s => [s.slot_index, s.applied_exertion!]));
     const fMap: Record<number, string> = {};
     for (const f of dayFatigues) fMap[f.slot_index] = f.rating.toFixed(1);
     fatigueMap = fMap;
@@ -160,12 +199,29 @@
   let totalEntryHours = $derived(entries.reduce((sum, e) => sum + (Number(e.duration_hours) || 0), 0));
   let isLegacyDay = $derived(filledCount === 0 && entries.length > 0);
 
-  function setSlot(slotIndex: number, activityTypeId: number | null) {
+  function setSlot(
+    slotIndex: number,
+    activityTypeId: number | null,
+    exertion: number | null = null,
+    appliedOverride?: number,
+  ) {
     const date = selectedDate;
     const next = { ...slotMap };
-    if (activityTypeId == null) delete next[slotIndex];
-    else next[slotIndex] = activityTypeId;
+    const nextExertions = { ...exertionMap };
+    const applied = { ...appliedMap };
+    if (activityTypeId == null) {
+      delete next[slotIndex];
+      delete nextExertions[slotIndex];
+      delete applied[slotIndex];
+    } else {
+      next[slotIndex] = activityTypeId;
+      if (exertion == null) delete nextExertions[slotIndex];
+      else nextExertions[slotIndex] = exertion;
+      applied[slotIndex] = exertion ?? appliedOverride ?? effectiveTypeExertion(getType(activityTypeId));
+    }
     slotMap = next;
+    exertionMap = nextExertions;
+    appliedMap = applied;
 
     saveChain = saveChain.then(async () => {
       try {
@@ -173,6 +229,7 @@
           logDate: date,
           slotIndex,
           activityTypeId,
+          exertion,
         });
         if (date === selectedDate) entries = updated;
       } catch (e) {
@@ -180,6 +237,12 @@
         if (date === selectedDate) await loadDayActivities();
       }
     });
+  }
+
+  function setSlotExertion(slotIndex: number, value: string) {
+    const typeId = slotMap[slotIndex];
+    if (typeId == null) return;
+    setSlot(slotIndex, typeId, value === '' ? null : Number(value));
   }
 
   // Pending debounced fatigue saves, keyed by `${date}|${slotIdx}`, so typing saves
@@ -342,7 +405,7 @@
       id: t.id,
       name: t.name,
       categoryId: Number(t.category_id),
-      defaultEnergyCost: t.default_energy_cost ?? 'Medium',
+      defaultExertion: Number(t.default_exertion ?? legacyExertion(t.default_energy_cost)),
     }));
   }
 
@@ -351,10 +414,11 @@
       await invoke('create_activity_type', {
         name: newTypeName,
         categoryId: Number(newTypeCatId),
-        defaultEnergyCost: newTypeCost,
+        defaultExertion: Number(newTypeExertion),
       });
       newTypeName = '';
       newTypeCatId = null;
+      newTypeExertion = 3;
     });
   }
 
@@ -560,6 +624,19 @@
     return bytes >= 1_048_576 ? `${(bytes / 1_048_576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
 
+  let dayTotals = $derived.by(() => {
+    const byKey = new Map<string, any>();
+    for (const entry of entries) {
+      const t = getType(entry.activity_type_id);
+      const exertion = Number(entry.exertion ?? t?.default_exertion ?? legacyExertion(entry.energy_cost ?? t?.default_energy_cost));
+      const key = `${entry.activity_type_id}:${exertion}`;
+      const current = byKey.get(key) ?? { ...entry, exertion, duration_hours: 0 };
+      current.duration_hours += Number(entry.duration_hours) || 0;
+      byKey.set(key, current);
+    }
+    return [...byKey.values()].sort((a, b) => b.duration_hours - a.duration_hours);
+  });
+
   let loadBuckets = $derived.by(() => {
     const { phys, cog, sens, total } = computeDayLoad(entries, activityTypes, categories);
     const scale = Math.max(total > 0 ? Math.max(phys, cog, sens) : 1, 0.001);
@@ -573,7 +650,9 @@
   {@const actType = typeId != null ? getType(typeId) : undefined}
   {@const cat = actType ? getCategory(actType.category_id) : undefined}
   {@const color = cat ? loadGroupColor(cat.load_group) : null}
-  {@const tier = energyTier(actType, cat)}
+  {@const effectiveExertion = slotEffectiveExertion(slotIdx)}
+  {@const tier = energyTier(actType, cat, effectiveExertion)}
+  {@const defaultExertion = effectiveTypeExertion(actType)}
   <div class="slot-row {tier}" class:filled={typeId != null} class:hour-mark={slotIdx % 2 === 0}>
     <span class="slot-time" class:half={slotIdx % 2 === 1}>{slotLabel(slotIdx)}</span>
     <span class="slot-dot" style:background={color ?? 'transparent'} class:on={color != null}></span>
@@ -599,12 +678,24 @@
       </select>
       <span class="slot-chevron">▾</span>
     </div>
+    {#if typeId != null}
+      <select
+        class="slot-exertion"
+        value={slotExertion(slotIdx) ?? ''}
+        onchange={(e) => setSlotExertion(slotIdx, e.currentTarget.value)}
+        aria-label="Exertion for {actType?.name ?? 'activity'} at {slotLabel(slotIdx)}"
+        title="Exertion: Auto uses the activity default ({defaultExertion}); 1 = very light, 5 = very hard"
+      >
+        <option value="">{slotExertion(slotIdx) == null ? `Auto · ${effectiveExertion}` : `Use default · ${defaultExertion}`}</option>
+        {#each EXERTIONS as level}<option value={level.value}>{level.value} · {level.label.split(' · ')[1]}</option>{/each}
+      </select>
+    {/if}
     <div class="slot-actions">
       {#if typeId != null}
         {#if nextSlotIdx !== null}
           <button
             class="slot-btn"
-            onclick={() => setSlot(nextSlotIdx, typeId)}
+            onclick={() => setSlot(nextSlotIdx, typeId, slotExertion(slotIdx), slotEffectiveExertion(slotIdx) ?? undefined)}
             aria-label="Copy to {slotLabel(nextSlotIdx)}"
             title="Copy to {slotLabel(nextSlotIdx)}"
           >
@@ -718,9 +809,9 @@
         <div class="list-head-left">
           <span class="card-heading">Daily schedule</span>
           <div class="energy-legend">
-            <span class="leg-pill tier-low">Low</span>
-            <span class="leg-pill tier-medium">Medium</span>
-            <span class="leg-pill tier-high">High</span>
+            <span class="leg-pill tier-low">1–2 Light</span>
+            <span class="leg-pill tier-medium">3 Moderate</span>
+            <span class="leg-pill tier-high">4–5 Hard</span>
             <span class="leg-pill tier-sleep">Sleep</span>
           </div>
         </div>
@@ -817,20 +908,20 @@
       </div>
       {#if entries.length > 0}
         <div class="day-totals">
-          {#each entries as e (e.activity_type_id)}
+          {#each dayTotals as e (`${e.activity_type_id}:${e.exertion}`)}
             {@const t = getType(e.activity_type_id)}
             {@const c = getCategory(t?.category_id)}
-            <span class="day-total-chip">
+            <span class="day-total-chip" title="Exertion {e.exertion} of 5">
               <span class="chip-dot" style:background={loadGroupColor(c?.load_group)}></span>
-              {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h</strong>
+              {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h · {e.exertion}/5</strong>
             </span>
           {/each}
         </div>
       {/if}
       <div class="load-note">
-        Load = hours &times; the category's energy weight &times; the activity's energy cost
-        (Low 0.7 / Medium 1.0 / High 2.0). Tune those in <strong>Manage activities</strong> below;
-        the same figures drive the <a href="/pacing">Pacing</a> charts.
+        Load = hours &times; the category's energy weight &times; exertion factor
+        (1:&nbsp;0.5, 2:&nbsp;0.7, 3:&nbsp;1.0, 4:&nbsp;1.5, 5:&nbsp;2.0). Override an individual 30-minute slot beside the activity;
+        auto uses the activity default. The same figures drive the <a href="/pacing">Pacing</a> charts.
       </div>
     </div>
 
@@ -1028,12 +1119,12 @@
       <div class="manage-section">
         <div class="section-heading">Activities</div>
         <div class="section-note">
-          Energy cost is the default applied to new entries. Days already logged keep the cost
-          stored on them, so history doesn't shift when you retune an activity. An activity that
+          Default exertion is applied when an activity is first logged. Individual slots can be overridden without changing history.
+          Days already logged keep the exertion stored on them, so retuning a default won't rewrite history. An activity that
           appears on any logged day can't be deleted until those entries are cleared.
         </div>
         <div class="grid-head type-grid">
-          <span>Name</span><span>Category</span><span>Energy cost</span><span>Logged</span><span></span>
+          <span>Name</span><span>Category</span><span>Default exertion</span><span>Logged</span><span></span>
         </div>
         {#each typesByCategory as group (group.cat.id)}
           {#if group.types.length}
@@ -1045,8 +1136,8 @@
                 <select class="cell-input" bind:value={t.category_id} onchange={() => saveType(t)} aria-label="Category">
                   {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
                 </select>
-                <select class="cell-input" bind:value={t.default_energy_cost} onchange={() => saveType(t)} aria-label="Energy cost">
-                  {#each ENERGY_COSTS as c}<option value={c}>{c}</option>{/each}
+                <select class="cell-input" bind:value={t.default_exertion} onchange={() => saveType(t)} aria-label="Default exertion">
+                  {#each EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
                 </select>
                 <span class="used-count">{used || '\u2014'}</span>
                 <button class="del-btn" onclick={() => removeType(t.id)} disabled={used > 0}
@@ -1064,8 +1155,8 @@
             <option value={null}>Category&hellip;</option>
             {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
           </select>
-          <select class="cell-input" bind:value={newTypeCost} aria-label="Energy cost">
-            {#each ENERGY_COSTS as c}<option value={c}>{c}</option>{/each}
+          <select class="cell-input" bind:value={newTypeExertion} aria-label="Default exertion">
+            {#each EXERTIONS as level}<option value={level.value}>{level.label}</option>{/each}
           </select>
           <span></span>
           <button class="add-mini" onclick={addType} disabled={!newTypeName.trim() || newTypeCatId == null}>Add</button>
@@ -1127,6 +1218,8 @@
   .slot-select:hover, .slot-select:focus { background:rgba(255,255,255,.55); border-color:var(--border); outline:none; }
   :global(.dark) .slot-select:hover, :global(.dark) .slot-select:focus { background:rgba(255,255,255,.06); }
   .slot-chevron { position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:10px; }
+  .slot-exertion { width:88px; flex:0 0 auto; background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--tp); font-size:12px; padding:6px 7px; }
+  .slot-exertion:focus { outline:2px solid color-mix(in srgb, var(--accent) 35%, transparent); border-color:var(--accent); }
   .slot-actions { width:56px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:2px; }
   .slot-btn { width:26px; height:26px; border-radius:7px; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
   .slot-btn:hover { background:var(--card); color:var(--accent-fg); }
@@ -1199,7 +1292,7 @@
   .section-note { font-size:12px; color:var(--tm); line-height:1.55; margin:3px 0 12px; max-width:78ch; }
 
   .cat-grid { grid-template-columns:1fr 130px 165px 34px; }
-  .type-grid { grid-template-columns:1fr 190px 120px 62px 34px; }
+  .type-grid { grid-template-columns:1fr 180px 150px 56px 34px; }
   .grid-head, .grid-row { display:grid; gap:10px; align-items:center; }
   .grid-head { padding:0 0 6px; }
   .grid-head span { font-size:10px; letter-spacing:.05em; text-transform:uppercase; font-weight:800; color:var(--tm); }

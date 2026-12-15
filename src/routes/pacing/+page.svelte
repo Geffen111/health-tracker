@@ -18,6 +18,7 @@
     category: string;
     activity_type: string;
     energy_cost: string | null;
+    exertion?: number;
     hours: number;
     load: number;
   }
@@ -76,7 +77,7 @@
       const d = m.get(r.log_date) ?? { hours: 0, load: 0, high: 0, top: '', topHours: 0 };
       d.hours += r.hours;
       d.load += r.load;
-      if (r.energy_cost === 'High') d.high += r.hours;
+      if ((r.exertion ?? (r.energy_cost === 'High' ? 5 : r.energy_cost === 'Low' ? 2 : 3)) >= 4) d.high += r.hours;
       if (r.hours > d.topHours) { d.top = r.activity_type; d.topHours = r.hours; }
       m.set(r.log_date, d);
     }

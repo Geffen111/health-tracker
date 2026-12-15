@@ -2,6 +2,22 @@ use crate::models::{ActivityCategory, ActivityEntry, ActivityFatigueRating, Acti
 use sqlx::SqlitePool;
 use tauri::State;
 
+fn valid_exertion(value: i64) -> Result<i64, String> {
+    if (1..=5).contains(&value) {
+        Ok(value)
+    } else {
+        Err("Exertion must be between 1 and 5.".to_string())
+    }
+}
+
+fn legacy_cost(value: i64) -> &'static str {
+    match value {
+        1 | 2 => "Low",
+        3 => "Medium",
+        _ => "High",
+    }
+}
+
 #[tauri::command]
 pub async fn list_activity_categories(pool: State<'_, SqlitePool>) -> Result<Vec<ActivityCategory>, String> {
     sqlx::query_as::<_, ActivityCategory>("SELECT * FROM activity_categories ORDER BY name")
@@ -48,11 +64,11 @@ pub async fn get_activities_for_date(
 #[tauri::command]
 pub async fn add_activity_entry(pool: State<'_, SqlitePool>, entry: ActivityEntry) -> Result<i64, String> {
     sqlx::query(
-        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, notes)
-         VALUES (?, ?, ?, ?, ?)"
+        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion, notes)
+         VALUES (?, ?, ?, ?, ?, ?)"
     )
     .bind(&entry.log_date).bind(entry.activity_type_id).bind(entry.duration_hours)
-    .bind(&entry.energy_cost).bind(&entry.notes)
+    .bind(legacy_cost(entry.exertion)).bind(entry.exertion).bind(&entry.notes)
     .execute(&*pool)
     .await
     .map(|r| r.last_insert_rowid())
@@ -68,37 +84,43 @@ pub async fn set_activity_duration(
     log_date: String,
     activity_type_id: i64,
     duration_hours: f64,
+    exertion: Option<i64>,
 ) -> Result<(), String> {
-    let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM activity_log WHERE log_date = ? AND activity_type_id = ?")
+    let existing: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT id, exertion FROM activity_log WHERE log_date = ? AND activity_type_id = ?")
         .bind(&log_date).bind(activity_type_id)
         .fetch_optional(&*pool).await.map_err(|e| e.to_string())?;
 
     if duration_hours <= 0.0 {
-        if let Some((id,)) = existing {
+        if let Some((id, _)) = existing {
             sqlx::query("DELETE FROM activity_log WHERE id = ?")
                 .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
 
-    let energy: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT default_energy_cost FROM activity_types WHERE id = ?")
+    let energy: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT default_energy_cost, default_exertion FROM activity_types WHERE id = ?")
         .bind(activity_type_id)
         .fetch_optional(&*pool).await.map_err(|e| e.to_string())?;
-    let energy_cost = energy.and_then(|r| r.0).unwrap_or_else(|| "Medium".to_string());
+    let (default_cost, default_exertion) = energy.unwrap_or((Some("Medium".to_string()), 3));
+    let default_exertion = exertion.unwrap_or(default_exertion).clamp(1, 5);
+    let energy_cost = legacy_cost(default_exertion).to_string();
+    let _ = default_cost;
 
     match existing {
-        Some((id,)) => {
-            sqlx::query("UPDATE activity_log SET duration_hours = ?, energy_cost = ? WHERE id = ?")
-                .bind(duration_hours).bind(&energy_cost).bind(id)
+        Some((id, existing_exertion)) => {
+            let selected_exertion = exertion.unwrap_or(existing_exertion).clamp(1, 5);
+            let energy_cost = legacy_cost(selected_exertion).to_string();
+            sqlx::query("UPDATE activity_log SET duration_hours = ?, energy_cost = ?, exertion = ? WHERE id = ?")
+                .bind(duration_hours).bind(&energy_cost).bind(selected_exertion).bind(id)
                 .execute(&*pool).await.map_err(|e| e.to_string())?;
         }
         None => {
             sqlx::query(
-                "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost)
-                 VALUES (?, ?, ?, ?)")
-                .bind(&log_date).bind(activity_type_id).bind(duration_hours).bind(&energy_cost)
+                "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion)
+                 VALUES (?, ?, ?, ?, ?)")
+                .bind(&log_date).bind(activity_type_id).bind(duration_hours).bind(&energy_cost).bind(default_exertion)
                 .execute(&*pool).await.map_err(|e| e.to_string())?;
         }
     }
@@ -128,7 +150,7 @@ pub async fn get_activity_slots_for_date(
     date: String,
 ) -> Result<Vec<ActivitySlot>, String> {
     sqlx::query_as::<_, ActivitySlot>(
-        "SELECT log_date, slot_index, activity_type_id
+        "SELECT log_date, slot_index, activity_type_id, exertion, applied_exertion
          FROM activity_slots WHERE log_date = ? ORDER BY slot_index",
     )
     .bind(&date)
@@ -142,23 +164,44 @@ async fn write_activity_slot(
     log_date: &str,
     slot_index: i64,
     activity_type_id: Option<i64>,
+    exertion: Option<i64>,
 ) -> Result<Vec<ActivityEntry>, String> {
     if !(0..48).contains(&slot_index) {
         return Err(format!("Invalid slot_index: {} (expected 0..47).", slot_index));
+    }
+    if let Some(value) = exertion {
+        valid_exertion(value)?;
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
     match activity_type_id {
         Some(tid) => {
+            let applied_exertion = match exertion {
+                Some(value) => value,
+                None => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT default_exertion FROM activity_types WHERE id = ?",
+                )
+                .bind(tid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .unwrap_or(3),
+            };
             sqlx::query(
-                "INSERT INTO activity_slots (log_date, slot_index, activity_type_id)
-                 VALUES (?, ?, ?)
-                 ON CONFLICT(log_date, slot_index) DO UPDATE SET activity_type_id = excluded.activity_type_id",
+                "INSERT INTO activity_slots (log_date, slot_index, activity_type_id, exertion, applied_exertion)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(log_date, slot_index) DO UPDATE SET
+                   activity_type_id = excluded.activity_type_id,
+                   exertion = excluded.exertion,
+                   applied_exertion = excluded.applied_exertion",
             )
             .bind(log_date)
             .bind(slot_index)
             .bind(tid)
+            .bind(exertion)
+            .bind(applied_exertion)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
@@ -181,15 +224,20 @@ async fn write_activity_slot(
         .map_err(|e| e.to_string())?;
 
     sqlx::query(
-        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost)
-         SELECT s.log_date,
-                s.activity_type_id,
+        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion)
+         SELECT src.log_date,
+                src.activity_type_id,
                 COUNT(*) * 0.5,
-                COALESCE(at.default_energy_cost, 'Medium')
-         FROM activity_slots s
-         JOIN activity_types at ON at.id = s.activity_type_id
-         WHERE s.log_date = ?
-         GROUP BY s.activity_type_id",
+                CASE WHEN src.exertion <= 2 THEN 'Low' WHEN src.exertion = 3 THEN 'Medium' ELSE 'High' END,
+                src.exertion
+         FROM (
+           SELECT s.log_date, s.activity_type_id,
+                  s.applied_exertion AS exertion
+           FROM activity_slots s
+           JOIN activity_types at ON at.id = s.activity_type_id
+           WHERE s.log_date = ?
+         ) AS src
+         GROUP BY src.log_date, src.activity_type_id, src.exertion",
     )
     .bind(log_date)
     .execute(&mut *tx)
@@ -213,8 +261,9 @@ pub async fn set_activity_slot(
     log_date: String,
     slot_index: i64,
     activity_type_id: Option<i64>,
+    exertion: Option<i64>,
 ) -> Result<Vec<ActivityEntry>, String> {
-    write_activity_slot(&pool, &log_date, slot_index, activity_type_id).await
+    write_activity_slot(&pool, &log_date, slot_index, activity_type_id, exertion).await
 }
 
 // ── Intraday fatigue ratings (anchored to a 30-minute slot) ──
@@ -293,7 +342,6 @@ pub async fn set_activity_fatigue_rating(
 /// stored, since `pacing.rs` matches on these exact values.
 const LOAD_GROUPS: [&str; 3] = ["physical", "cognitive", "sensory"];
 /// Energy costs an activity type may default to — the factors applied in `pacing.rs`.
-const ENERGY_COSTS: [&str; 3] = ["Low", "Medium", "High"];
 
 fn validate(value: &str, allowed: &[&str], field: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -319,6 +367,7 @@ pub struct ActivityTypeUsage {
     pub name: String,
     pub category_id: i64,
     pub default_energy_cost: Option<String>,
+    pub default_exertion: i64,
     pub entry_count: i64,
 }
 
@@ -327,8 +376,8 @@ pub async fn list_activity_types_with_usage(
     pool: State<'_, SqlitePool>,
 ) -> Result<Vec<ActivityTypeUsage>, String> {
     sqlx::query_as::<_, ActivityTypeUsage>(
-        "SELECT at.id, at.name, at.category_id, at.default_energy_cost, \
-                CAST(COUNT(al.id) AS INTEGER) AS entry_count \
+        "SELECT at.id, at.name, at.category_id, at.default_energy_cost, at.default_exertion, \
+                CAST(COUNT(DISTINCT al.log_date) AS INTEGER) AS entry_count \
          FROM activity_types at \
          LEFT JOIN activity_log al ON al.activity_type_id = at.id \
          GROUP BY at.id ORDER BY at.name",
@@ -406,12 +455,13 @@ pub async fn create_activity_type(
     pool: State<'_, SqlitePool>,
     name: String,
     category_id: i64,
-    default_energy_cost: String,
+    default_exertion: i64,
 ) -> Result<i64, String> {
     let name = clean_name(&name)?;
-    validate(&default_energy_cost, &ENERGY_COSTS, "energy cost")?;
-    sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost) VALUES (?, ?, ?)")
-        .bind(&name).bind(category_id).bind(&default_energy_cost)
+    let default_exertion = valid_exertion(default_exertion)?;
+    let default_energy_cost = legacy_cost(default_exertion);
+    sqlx::query("INSERT INTO activity_types (name, category_id, default_energy_cost, default_exertion) VALUES (?, ?, ?, ?)")
+        .bind(&name).bind(category_id).bind(default_energy_cost).bind(default_exertion)
         .execute(&*pool)
         .await
         .map(|r| r.last_insert_rowid())
@@ -422,20 +472,21 @@ pub async fn create_activity_type(
         })
 }
 
-/// Editing the energy cost here changes the DEFAULT applied to future entries. Days already
-/// logged keep the cost stored on their `activity_log` row, so history doesn't shift under you.
+/// Editing the default exertion here changes the DEFAULT applied to future entries. Days already
+/// logged keep the value stored on their `activity_log` rows, so history doesn't shift under you.
 #[tauri::command]
 pub async fn update_activity_type(
     pool: State<'_, SqlitePool>,
     id: i64,
     name: String,
     category_id: i64,
-    default_energy_cost: String,
+    default_exertion: i64,
 ) -> Result<(), String> {
     let name = clean_name(&name)?;
-    validate(&default_energy_cost, &ENERGY_COSTS, "energy cost")?;
-    sqlx::query("UPDATE activity_types SET name = ?, category_id = ?, default_energy_cost = ? WHERE id = ?")
-        .bind(&name).bind(category_id).bind(&default_energy_cost).bind(id)
+    let default_exertion = valid_exertion(default_exertion)?;
+    let default_energy_cost = legacy_cost(default_exertion);
+    sqlx::query("UPDATE activity_types SET name = ?, category_id = ?, default_energy_cost = ?, default_exertion = ? WHERE id = ?")
+        .bind(&name).bind(category_id).bind(default_energy_cost).bind(default_exertion).bind(id)
         .execute(&*pool)
         .await
         .map_err(|e| if e.to_string().contains("UNIQUE") {
@@ -491,14 +542,14 @@ mod tests {
             .fetch_one(&pool).await.unwrap();
 
         // Older day with total-only activity_log should stay untouched.
-        sqlx::query("INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost) VALUES ('2026-10-01', ?, 2.0, 'High')")
+        sqlx::query("INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion) VALUES ('2026-10-01', ?, 2.0, 'High', 5)")
             .bind(walking.0).execute(&pool).await.unwrap();
 
         // Log 3 slots of Walking (1.5 h) and 1 slot of Phone (0.5 h) on 2026-10-02.
-        write_activity_slot(&pool, "2026-10-02", 12, Some(walking.0)).await.unwrap();
-        write_activity_slot(&pool, "2026-10-02", 13, Some(walking.0)).await.unwrap();
-        write_activity_slot(&pool, "2026-10-02", 14, Some(walking.0)).await.unwrap();
-        let entries = write_activity_slot(&pool, "2026-10-02", 15, Some(phone.0)).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 12, Some(walking.0), None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 13, Some(walking.0), None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 14, Some(walking.0), None).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-02", 15, Some(phone.0), None).await.unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].activity_type_id, walking.0);
         assert!((entries[0].duration_hours - 1.5).abs() < 1e-9);
@@ -508,14 +559,14 @@ mod tests {
         assert_eq!(entries[1].energy_cost.as_deref(), Some("Low"));
 
         // Reassign slot 14 from Walking to Phone -> 1.0 h each.
-        let entries = write_activity_slot(&pool, "2026-10-02", 14, Some(phone.0)).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-02", 14, Some(phone.0), None).await.unwrap();
         let by_id = |id: i64| entries.iter().find(|e| e.activity_type_id == id).unwrap().duration_hours;
         assert!((by_id(walking.0) - 1.0).abs() < 1e-9);
         assert!((by_id(phone.0) - 1.0).abs() < 1e-9);
 
         // Clearing all slots removes that day's activity_log rows while leaving 2026-10-01 intact.
         for s in [12, 13, 14, 15] {
-            write_activity_slot(&pool, "2026-10-02", s, None).await.unwrap();
+            write_activity_slot(&pool, "2026-10-02", s, None, None).await.unwrap();
         }
         let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE log_date = '2026-10-02'")
             .fetch_one(&pool).await.unwrap();
@@ -526,10 +577,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slot_exertion_overrides_default_and_splits_rollup() {
+        let pool = pool().await;
+        let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
+            .fetch_one(&pool).await.unwrap();
+
+        write_activity_slot(&pool, "2026-10-03", 12, Some(walking.0), None).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-03", 13, Some(walking.0), Some(2)).await.unwrap();
+
+        assert_eq!(entries.len(), 2);
+        let default_row = entries.iter().find(|e| e.exertion == 5).unwrap();
+        let override_row = entries.iter().find(|e| e.exertion == 2).unwrap();
+        assert!((default_row.duration_hours - 0.5).abs() < 1e-9);
+        assert!((override_row.duration_hours - 0.5).abs() < 1e-9);
+        assert_eq!(default_row.energy_cost.as_deref(), Some("High"));
+        assert_eq!(override_row.energy_cost.as_deref(), Some("Low"));
+    }
+
+    #[tokio::test]
     async fn rejects_out_of_range_slot_index() {
         let pool = pool().await;
-        assert!(write_activity_slot(&pool, "2026-10-02", -1, None).await.is_err());
-        assert!(write_activity_slot(&pool, "2026-10-02", 48, None).await.is_err());
+        assert!(write_activity_slot(&pool, "2026-10-02", -1, None, None).await.is_err());
+        assert!(write_activity_slot(&pool, "2026-10-02", 48, None, None).await.is_err());
     }
 
     #[tokio::test]
