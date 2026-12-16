@@ -805,7 +805,7 @@
   <div class="export-bar">
     <div class="export-bar-left">
       <div class="export-bar-title">Export schedule to Excel (.xlsx)</div>
-      <div class="export-bar-sub">One day per column, keeping Low / Medium / High colours and Fatigue Rating rows.</div>
+      <div class="export-bar-sub">One day per column, shaded green to red by exertion 1–5, with AM / Midday / PM fatigue rows.</div>
     </div>
     <div class="export-bar-controls">
       <div class="export-presets">

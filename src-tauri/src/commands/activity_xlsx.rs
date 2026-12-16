@@ -1,6 +1,7 @@
 //! Export a date range of the 30-minute Activity schedule to a colour-coded `.xlsx`
-//! workbook, one day per column, retaining Light / Moderate / Hard exertion row colours
-//! (with the Sleep category left white) and inserted Fatigue Rating rows.
+//! workbook, one day per column. Each slot is shaded by its 1–5 exertion, green (1) to
+//! red (5); sleep (exertion 0) is left white. Fatigue ratings go in three fixed rows —
+//! AM (after 8:00 AM), Midday (after 12:00 PM) and PM (after 8:00 PM).
 //!
 //! Built directly as a standard OpenXML ZIP archive (PKZIP 2.0 Stored) so no extra
 //! Cargo dependencies are required, and verified in unit tests by reading the generated
@@ -9,7 +10,7 @@
 use crate::db::get_data_dir;
 use chrono::{Duration, NaiveDate};
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use tauri::State;
 
@@ -43,9 +44,8 @@ struct RangeFatigueRow {
 const ST_HEADER: u8 = 1;
 const ST_TIME_HOUR: u8 = 2;
 const ST_TIME_HALF: u8 = 3;
-const ST_LOW: u8 = 4;
-const ST_MED: u8 = 5;
-const ST_HIGH: u8 = 6;
+/// Exertion 1..=5, green to red (index = exertion - 1).
+const ST_EXERTION: [u8; 5] = [4, 5, 6, 14, 15];
 const ST_SLEEP: u8 = 7;
 const ST_EMPTY: u8 = 8;
 const ST_FATIGUE_LABEL: u8 = 9;
@@ -97,11 +97,23 @@ fn exertion_style(category_name: &str, activity_name: &str, exertion: i64) -> u8
     {
         return ST_SLEEP;
     }
-    match exertion {
-        1 | 2 => ST_LOW,
-        4 | 5 => ST_HIGH,
-        _ => ST_MED,
-    }
+    ST_EXERTION[(exertion.clamp(1, 5) - 1) as usize]
+}
+
+/// The three fatigue rows: label, the slot whose row they follow, and the slot range
+/// (half-open) of ratings they collect. Boundaries sit halfway between the anchors
+/// (10:00 AM and 4:00 PM).
+const FATIGUE_PERIODS: [(&str, i64, i64, i64); 3] = [
+    ("Fatigue AM", 16, 0, 20),
+    ("Fatigue Midday", 24, 20, 32),
+    ("Fatigue PM", 40, 32, 48),
+];
+
+fn fatigue_period(slot_index: i64) -> usize {
+    FATIGUE_PERIODS
+        .iter()
+        .position(|&(_, _, lo, hi)| slot_index >= lo && slot_index < hi)
+        .unwrap_or(FATIGUE_PERIODS.len() - 1)
 }
 
 fn exertion_factor(exertion: i64) -> f64 {
@@ -147,17 +159,19 @@ fn styles_xml() -> &'static str {
     <font><b/><i/><sz val="10"/><color rgb="FF4B568C"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FF3B467A"/><name val="Calibri"/></font>
   </fonts>
-  <fills count="10">
+  <fills count="12">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFDCEAE6"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF4F8F7"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF9FBFA"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFE8F3E3"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFFBF1D9"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFF8E4DD"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFB9E2B5"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDDEDB0"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFEDA8"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFEAECF7"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFEEF3F1"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFCCB9A"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF4A6A0"/></patternFill></fill>
   </fills>
   <borders count="2">
     <border><left/><right/><top/><bottom/><diagonal/></border>
@@ -172,7 +186,7 @@ fn styles_xml() -> &'static str {
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="14">
+  <cellXfs count="16">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
@@ -187,6 +201,8 @@ fn styles_xml() -> &'static str {
     <xf numFmtId="0" fontId="1" fillId="9" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
     <xf numFmtId="164" fontId="1" fillId="9" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="10" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="11" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
   </cellXfs>
 </styleSheet>"#
 }
@@ -369,17 +385,22 @@ pub(crate) async fn build_activity_xlsx_bytes(
         );
     }
 
-    let mut fatigues: HashMap<(String, i64), f64> = HashMap::new();
-    let mut fatigue_slots: BTreeMap<i64, bool> = BTreeMap::new();
+    // Each rating lands in its period's row; when a day has several ratings in one
+    // period, the one logged nearest the anchor time wins. The daily average below
+    // still uses every rating.
+    let mut fatigues: HashMap<(String, usize), (i64, f64)> = HashMap::new();
+    let mut fatigue_all: HashMap<String, (f64, usize)> = HashMap::new();
     for r in fatigue_rows {
-        if r.slot_index < 12 {
-            has_early = true;
+        let period = fatigue_period(r.slot_index);
+        let anchor = FATIGUE_PERIODS[period].1;
+        let dist = (r.slot_index - anchor).abs();
+        let entry = fatigues.entry((r.log_date.clone(), period)).or_insert((i64::MAX, 0.0));
+        if dist < entry.0 {
+            *entry = (dist, r.rating);
         }
-        if r.slot_index >= 46 {
-            has_late = true;
-        }
-        fatigue_slots.insert(r.slot_index, true);
-        fatigues.insert((r.log_date, r.slot_index), r.rating);
+        let all = fatigue_all.entry(r.log_date).or_insert((0.0, 0));
+        all.0 += r.rating;
+        all.1 += 1;
     }
 
     // Chronological slots: always 6:00 AM–10:30 PM (12..=45); include early morning
@@ -427,8 +448,6 @@ pub(crate) async fn build_activity_xlsx_bytes(
     // Per-day totals tracked while emitting rows
     let mut day_hours = vec![0.0f64; dates.len()];
     let mut day_load = vec![0.0f64; dates.len()];
-    let mut day_fatigue_sum = vec![0.0f64; dates.len()];
-    let mut day_fatigue_cnt = vec![0usize; dates.len()];
 
     for slot_idx in ordered_slots {
         row_num += 1;
@@ -447,15 +466,13 @@ pub(crate) async fn build_activity_xlsx_bytes(
         }
         sheet.push_str("</row>");
 
-        // Inserted Fatigue Rating row immediately after this slot when any day logged one
-        if fatigue_slots.contains_key(&slot_idx) {
+        // Fixed fatigue row (AM / Midday / PM) after its anchor slot
+        if let Some(period) = FATIGUE_PERIODS.iter().position(|p| p.1 == slot_idx) {
             row_num += 1;
             let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
-            sheet.push_str(&cell_str(0, row_num, ST_FATIGUE_LABEL, "Fatigue Rating"));
+            sheet.push_str(&cell_str(0, row_num, ST_FATIGUE_LABEL, FATIGUE_PERIODS[period].0));
             for (i, iso) in date_isos.iter().enumerate() {
-                if let Some(&rating) = fatigues.get(&(iso.clone(), slot_idx)) {
-                    day_fatigue_sum[i] += rating;
-                    day_fatigue_cnt[i] += 1;
+                if let Some(&(_, rating)) = fatigues.get(&(iso.clone(), period)) {
                     sheet.push_str(&cell_num(i + 1, row_num, ST_FATIGUE_VAL, rating));
                 } else {
                     sheet.push_str(&cell_blank(i + 1, row_num, ST_FATIGUE_LABEL));
@@ -482,13 +499,13 @@ pub(crate) async fn build_activity_xlsx_bytes(
     }
     sheet.push_str("</row>");
 
-    if day_fatigue_cnt.iter().any(|&c| c > 0) {
+    if !fatigue_all.is_empty() {
         row_num += 1;
         let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
         sheet.push_str(&cell_str(0, row_num, ST_FATIGUE_LABEL, "Avg fatigue"));
-        for i in 0..dates.len() {
-            if day_fatigue_cnt[i] > 0 {
-                let avg = day_fatigue_sum[i] / day_fatigue_cnt[i] as f64;
+        for (i, iso) in date_isos.iter().enumerate() {
+            if let Some(&(sum, cnt)) = fatigue_all.get(iso) {
+                let avg = sum / cnt as f64;
                 sheet.push_str(&cell_num(i + 1, row_num, ST_FATIGUE_VAL, avg));
             } else {
                 sheet.push_str(&cell_blank(i + 1, row_num, ST_FATIGUE_LABEL));
@@ -501,11 +518,11 @@ pub(crate) async fn build_activity_xlsx_bytes(
     row_num += 2;
     let _ = write!(sheet, r#"<row r="{}" ht="20" customHeight="1">"#, row_num);
     sheet.push_str(&cell_str(0, row_num, ST_KEY_LABEL, "Key:"));
-    sheet.push_str(&cell_str(1, row_num, ST_LOW, "Low energy"));
-    sheet.push_str(&cell_str(2, row_num, ST_MED, "Medium energy"));
-    sheet.push_str(&cell_str(3, row_num, ST_HIGH, "High energy"));
-    sheet.push_str(&cell_str(4, row_num, ST_SLEEP, "Sleep"));
-    sheet.push_str(&cell_str(5, row_num, ST_FATIGUE_LABEL, "Fatigue Rating"));
+    for (n, &style) in ST_EXERTION.iter().enumerate() {
+        sheet.push_str(&cell_str(n + 1, row_num, style, &format!("Exertion {}", n + 1)));
+    }
+    sheet.push_str(&cell_str(6, row_num, ST_SLEEP, "Sleep"));
+    sheet.push_str(&cell_str(7, row_num, ST_FATIGUE_LABEL, "Fatigue"));
     sheet.push_str("</row>");
 
     sheet.push_str("</sheetData></worksheet>");
@@ -569,9 +586,17 @@ mod tests {
         assert_eq!(exertion_style("Sleep & rest", "Dozing/Resting/Nothing", 5), ST_SLEEP);
         assert_eq!(exertion_style("Movement & outdoors", "Sleep", 3), ST_SLEEP);
         assert_eq!(exertion_style("Movement & outdoors", "Rest", 0), ST_SLEEP);
-        assert_eq!(exertion_style("Screen / Sedentary", "TV", 1), ST_LOW);
-        assert_eq!(exertion_style("Domestic", "Cooking", 3), ST_MED);
-        assert_eq!(exertion_style("Physical / Active", "Walking", 5), ST_HIGH);
+        assert_eq!(exertion_style("Screen / Sedentary", "TV", 1), ST_EXERTION[0]);
+        assert_eq!(exertion_style("Screen / Sedentary", "Reading", 2), ST_EXERTION[1]);
+        assert_eq!(exertion_style("Domestic", "Cooking", 3), ST_EXERTION[2]);
+        assert_eq!(exertion_style("Domestic", "Cleaning", 4), ST_EXERTION[3]);
+        assert_eq!(exertion_style("Physical / Active", "Walking", 5), ST_EXERTION[4]);
+        assert_eq!(fatigue_period(14), 0);
+        assert_eq!(fatigue_period(19), 0);
+        assert_eq!(fatigue_period(20), 1);
+        assert_eq!(fatigue_period(31), 1);
+        assert_eq!(fatigue_period(32), 2);
+        assert_eq!(fatigue_period(47), 2);
         assert!((exertion_factor(0) - 0.0).abs() < 1e-9);
     }
 
@@ -594,7 +619,8 @@ mod tests {
             .bind(walking.0).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO activity_slots (log_date, slot_index, activity_type_id) VALUES ('2026-12-02', 12, ?)")
             .bind(nap.0).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO activity_fatigue_ratings (log_date, slot_index, rating) VALUES ('2026-12-01', 12, 6.5)")
+        // Two AM ratings (6:00, 8:30): the one nearer 8:00 AM wins the AM row.
+        sqlx::query("INSERT INTO activity_fatigue_ratings (log_date, slot_index, rating) VALUES ('2026-12-01', 12, 6.5), ('2026-12-01', 17, 5.0), ('2026-12-01', 30, 7.0)")
             .execute(&pool).await.unwrap();
 
         let bytes = build_activity_xlsx_bytes(&pool, "2026-12-01", "2026-12-02").await.unwrap();
@@ -611,8 +637,15 @@ mod tests {
         assert_eq!(range.get((1, 1)), Some(&Data::String("Walking".into())));
         assert_eq!(range.get((1, 2)), Some(&Data::String("Nap".into())));
 
-        // Row 2: Inserted Fatigue Rating row right after 6:00 AM -> 6.5 | empty
-        assert_eq!(range.get((2, 0)), Some(&Data::String("Fatigue Rating".into())));
-        assert_eq!(range.get((2, 1)), Some(&Data::Float(6.5)));
+        // No fatigue row after 6:00 AM any more; AM row follows 8:00 AM (row 5 + 1).
+        assert_eq!(range.get((2, 0)), Some(&Data::String("6:30 AM".into())));
+        assert_eq!(range.get((5, 0)), Some(&Data::String("8:00 AM".into())));
+        assert_eq!(range.get((6, 0)), Some(&Data::String("Fatigue AM".into())));
+        assert_eq!(range.get((6, 1)), Some(&Data::Float(5.0)));
+        // Midday row follows 12:00 PM: 8 more slots after 8:00 AM, plus the AM row.
+        assert_eq!(range.get((15, 0)), Some(&Data::String("Fatigue Midday".into())));
+        assert_eq!(range.get((15, 1)), Some(&Data::Float(7.0)));
+        assert_eq!(range.get((32, 0)), Some(&Data::String("Fatigue PM".into())));
+        assert!(matches!(range.get((32, 1)), None | Some(Data::Empty)));
     }
 }
