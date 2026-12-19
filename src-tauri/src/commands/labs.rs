@@ -44,6 +44,10 @@ pub struct LabTestSummary {
     pub latest_value_num: Option<f64>,
     pub unit: Option<String>,
     pub flag: Option<String>,
+    /// A result on the latest test date was flagged out of range.
+    pub abnormal_latest: bool,
+    /// An earlier result was flagged out of range (the latest is not).
+    pub abnormal_earlier: bool,
 }
 
 /// One result as shown: possibly several stored rows that report the same thing.
@@ -154,12 +158,13 @@ Rules:
 - category: the panel this note represents, e.g. "FBE","Lipids","Iron Studies","Serology","CRP","Thyroid","Renal".
 - date: ISO "YYYY-MM-DD". Dates in the note are Australian. "3 Mar 2026"->"2026-03-03"; "03/03/26" (DD/MM/YY)->"2026-03-03"; "Mar 2026"->"2026-03-01" (first-of-month when no day). If the note has a single header date, use it for every row.
 - value_num: the numeric value as a JSON number, or null if non-numeric. For "<3" use value_num null, value_text "<3". For "84" use value_num 84.
-- value_text: the value exactly as written ("84","<3","Not detected","161").
+- value_text: the value as written without its flag marker ("84","<3","Not detected","161"); "70 ⚠" -> value 70, value_text "70". Flag markers (⚠, *, (H), (L), bold) belong in flag only.
 - unit: e.g. "mg/L","ug/L","x10^9/L"; null if none.
-- ref_low/ref_high: numeric bounds when known. "30-500"->30/500. "<4"->ref_high 4, ref_low null. ">50"->ref_low 50, ref_high null. null when qualitative/unknown.
+- ref_low/ref_high: numeric bounds when known. "30-500"->30/500. "<4"->ref_high 4, ref_low null. ">50"->ref_low 50, ref_high null. null when qualitative/unknown. With a descriptive multi-band range, use the boundary of the band marked normal: "< 5 deficient · 5-10 equivocal · > 10 normal"->ref_low 10; "< 350 deficient · 350-450 equivocal · > 450 normal"->ref_low 450; "Normal < 20 · Low pos 21-35 · Positive > 35"->ref_high 20.
 - ref_text: the reference exactly as written.
 - flag: "HIGH" or "LOW" if the value is flagged abnormal (look for ⚠, *, H, L, "HIGH"); else null.
 - If a table repeats earlier results (history columns), emit those too.
+- Omit rows with no result: a dash ("—") or "pending" is not a measurement.
 - Ignore narrative interpretation, methodology and "Source:" footers. Only emit measured analyte values. If there are none, return [].
 
 Note title: {title}
@@ -320,16 +325,109 @@ fn canonical_category(raw: Option<&str>) -> Option<String> {
     Some(CATEGORY_ALIASES.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()).unwrap_or_else(|| raw.to_string()))
 }
 
-/// "< 3", "<3" and "3.0" all read as the same value.
-fn value_key(p: &LabPoint) -> String {
-    match (&p.value_text, p.value_num) {
-        (Some(t), _) if !t.trim().is_empty() => {
-            let t: String = t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-            t.parse::<f64>().map(|n| format!("{}", n)).unwrap_or(t)
+/// A number written with a flag marker attached ("70 ⚠", "0.7 (L)", "363 (H)").
+/// None for qualifiers ("<3", ">90") and free text ("Negative", "Nil").
+fn numeric_value(text: &str) -> Option<f64> {
+    let mut s: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    loop {
+        if let Ok(n) = s.parse::<f64>() {
+            return n.is_finite().then_some(n);
         }
-        (_, Some(n)) => format!("{}", n),
-        _ => String::new(),
+        let stripped = ["(high)", "(low)", "(h)", "(l)", "⚠", "*", "!", "h", "l"]
+            .iter()
+            .find_map(|suffix| s.strip_suffix(suffix));
+        match stripped {
+            Some(rest) => s = rest.to_string(),
+            None => return None,
+        }
     }
+}
+
+/// "< 3", "<3", "3.0" and "70 ⚠" / "70" all read as the same value.
+fn value_key(p: &LabPoint) -> String {
+    if let Some(t) = p.value_text.as_deref().filter(|t| !t.trim().is_empty()) {
+        if let Some(n) = numeric_value(t) {
+            return format!("{}", n);
+        }
+        return t
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase();
+    }
+    match p.value_num {
+        Some(n) => format!("{}", n),
+        None => String::new(),
+    }
+}
+
+/// The numeric prefix of `s`, and what follows it.
+fn take_number(s: &str) -> Option<(f64, &str)> {
+    let end = s
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_digit() || *c == '.'))
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    let n = s[..end].parse::<f64>().ok()?;
+    Some((n, &s[end..]))
+}
+
+/// One segment of a range description: "< 4", "> 50", "30-500".
+fn parse_bound_segment(seg: &str) -> (Option<f64>, Option<f64>) {
+    let s = seg.trim();
+    for (marker, upper) in [('<', true), ('≤', true), ('>', false), ('≥', false)] {
+        if let Some(i) = s.find(marker) {
+            let rest = s[i + marker.len_utf8()..].trim_start_matches('=').trim();
+            if let Some((n, _)) = take_number(rest) {
+                return if upper { (None, Some(n)) } else { (Some(n), None) };
+            }
+        }
+    }
+    // "a-b" (en/em dashes are normalised to '-' by the caller)
+    let range = || {
+        let start = s.find(|c: char| c.is_ascii_digit())?;
+        let (lo, rest) = take_number(&s[start..])?;
+        let rest = rest.trim_start().strip_prefix('-')?.trim_start();
+        let (hi, _) = take_number(rest)?;
+        Some((Some(lo), Some(hi)))
+    };
+    range().unwrap_or((None, None))
+}
+
+/// If the range is descriptive ("< 5 deficient · 5-10 equivocal · > 10 normal"), the
+/// reference range is the band described as normal; otherwise the range text is one bound.
+fn infer_bounds(ref_text: &str) -> (Option<f64>, Option<f64>) {
+    let text = ref_text.trim().replace(['–', '—'], "-");
+    if text.is_empty() {
+        return (None, None);
+    }
+    if text.contains('·') {
+        return text
+            .split('·')
+            .find(|band| {
+                let band = band.to_lowercase();
+                band.contains("normal") || band.contains("unlikely")
+            })
+            .map(parse_bound_segment)
+            .unwrap_or((None, None));
+    }
+    parse_bound_segment(&text)
+}
+
+/// True for rows that record no measurement (a dash where the report had none, "pending").
+fn is_measurement(p: &LabPoint) -> bool {
+    if p.value_num.is_some() {
+        return true;
+    }
+    let t = p.value_text.as_deref().unwrap_or("").trim().to_lowercase();
+    !matches!(t.as_str(), "" | "-" | "–" | "—" | "pending" | "not collected" | "not done" | "n/a")
 }
 
 /// Days between two ISO dates (None if either won't parse).
@@ -410,7 +508,21 @@ pub async fn load_consolidated(pool: &SqlitePool) -> Result<Vec<LabPoint>, Strin
     for r in &mut rows {
         r.test_name = canonical_name(&r.test_name, r.category.as_deref());
         r.category = canonical_category(r.category.as_deref());
+        // The extractor sometimes leaves the number in the value text ("70 ⚠") with no
+        // numeric value, and the reference bounds only in the range text. Fill those in
+        // here so older rows chart and shade without a re-extraction.
+        if r.value_num.is_none() {
+            r.value_num = r.value_text.as_deref().and_then(numeric_value);
+        }
+        let (lo, hi) = infer_bounds(r.ref_text.as_deref().unwrap_or(""));
+        if r.ref_low.is_none() {
+            r.ref_low = lo;
+        }
+        if r.ref_high.is_none() {
+            r.ref_high = hi;
+        }
     }
+    rows.retain(is_measurement);
     rows.sort_by(|a, b| a.test_name.cmp(&b.test_name).then(a.result_date.cmp(&b.result_date)));
     Ok(consolidate(rows))
 }
@@ -420,33 +532,56 @@ pub async fn load_consolidated(pool: &SqlitePool) -> Result<Vec<LabPoint>, Strin
 pub async fn get_lab_tests(pool: State<'_, SqlitePool>) -> Result<Vec<LabTestSummary>, String> {
     let all = load_consolidated(&pool).await?;
     let mut out: Vec<LabTestSummary> = Vec::new();
-    for p in &all {
-        match out.last_mut() {
-            Some(t) if t.test_name == p.test_name => {
-                t.n += 1;
-                // Sorted by date, so the last one seen is the latest.
-                t.latest_date = p.result_date.clone();
-                t.latest_value_text = p.value_text.clone();
-                t.latest_value_num = p.value_num;
-                t.unit = p.unit.clone().or(t.unit.take());
-                t.flag = p.flag.clone();
-            }
-            _ => out.push(LabTestSummary {
-                test_name: p.test_name.clone(),
-                category: p.category.clone(),
-                n: 1,
-                latest_date: p.result_date.clone(),
-                latest_value_text: p.value_text.clone(),
-                latest_value_num: p.value_num,
-                unit: p.unit.clone(),
-                flag: p.flag.clone(),
-            }),
+    let mut start = 0;
+    while start < all.len() {
+        let mut end = start + 1;
+        while end < all.len() && all[end].test_name == all[start].test_name {
+            end += 1;
         }
+        let group = &all[start..end];
+        let last = &group[group.len() - 1];
+        // Parallel samples land on the same day; show a flagged result if that day has
+        // one, so the headline value and badge agree.
+        let latest = group
+            .iter()
+            .rev()
+            .take_while(|p| p.result_date == last.result_date)
+            .find(|p| p.flag.is_some())
+            .unwrap_or(last);
+        let (abnormal_latest, abnormal_earlier) = abnormal_status(group);
+        out.push(LabTestSummary {
+            test_name: latest.test_name.clone(),
+            category: latest.category.clone(),
+            n: group.len() as i64,
+            latest_date: last.result_date.clone(),
+            latest_value_text: latest.value_text.clone(),
+            latest_value_num: latest.value_num,
+            unit: latest.unit.clone().or_else(|| group.iter().rev().find_map(|p| p.unit.clone())),
+            flag: latest.flag.clone(),
+            abnormal_latest,
+            abnormal_earlier,
+        });
+        start = end;
     }
     out.sort_by(|a, b| {
         (a.category.is_none(), &a.category, &a.test_name).cmp(&(b.category.is_none(), &b.category, &b.test_name))
     });
     Ok(out)
+}
+
+/// (latest date has a flagged result, an earlier date has one). `group` is one test's
+/// results oldest-first.
+fn abnormal_status(group: &[LabPoint]) -> (bool, bool) {
+    let Some(last) = group.last() else {
+        return (false, false);
+    };
+    let latest = group
+        .iter()
+        .any(|p| p.result_date == last.result_date && p.flag.is_some());
+    let earlier = group
+        .iter()
+        .any(|p| p.result_date < last.result_date && p.flag.is_some());
+    (latest, earlier)
 }
 
 /// Every result for one analyte, oldest first (for the chart + table).
@@ -608,5 +743,65 @@ mod tests {
             ("CRP".into(), "2026-03-20".into(), 1),
         ]);
         assert!(out.iter().filter(|p| p.test_name == "ALP").all(|p| p.category.as_deref() == Some("Biochemistry")));
+    }
+
+    #[test]
+    fn reads_numbers_and_range_text() {
+        assert_eq!(numeric_value("84"), Some(84.0));
+        assert_eq!(numeric_value("70 ⚠"), Some(70.0));
+        assert_eq!(numeric_value("0.7 (L)"), Some(0.7));
+        assert_eq!(numeric_value("363 (H)"), Some(363.0));
+        assert_eq!(numeric_value("<3"), None);
+        assert_eq!(numeric_value("> 90"), None);
+        assert_eq!(numeric_value("Negative"), None);
+
+        assert_eq!(infer_bounds("30–500"), (Some(30.0), Some(500.0)));
+        assert_eq!(infer_bounds("< 15"), (None, Some(15.0)));
+        assert_eq!(infer_bounds("> 59"), (Some(59.0), None));
+        assert_eq!(infer_bounds("< 5 deficient · 5–10 equivocal · > 10 normal"), (Some(10.0), None));
+        assert_eq!(
+            infer_bounds("< 150 deficient · 150–260 indeterminate · 260–350 borderline · > 350 deficiency unlikely"),
+            (Some(350.0), None)
+        );
+        assert_eq!(infer_bounds("Normal < 20 · Low pos 21–35 · Positive > 35"), (None, Some(20.0)));
+        assert_eq!(infer_bounds("not stated"), (None, None));
+        assert_eq!(infer_bounds("— (95% confidence level)"), (None, None));
+    }
+
+    #[test]
+    fn flagged_markers_do_not_split_one_result() {
+        let mut rows = vec![
+            pt("ALT", "LFTs", "2026-03-01", "70", "a.md"),
+            pt("ALT", "LFTs", "2026-03-03", "70 ⚠", "b.md"),
+            pt("ALT", "LFTs", "2026-03-03", "70", "c.md"),
+        ];
+        rows.sort_by(|a, b| a.test_name.cmp(&b.test_name).then(a.result_date.cmp(&b.result_date)));
+        let out = consolidate(rows);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].result_date, "2026-03-03");
+        assert_eq!(out[0].sources.len(), 3);
+    }
+
+    #[test]
+    fn drops_rows_with_no_measurement() {
+        let dash = pt("AST", "LFTs", "2024-07-28", "—", "a.md");
+        assert!(!is_measurement(&dash));
+        let pending = pt("ESR", "ESR", "2026-12-08", "pending", "b.md");
+        assert!(!is_measurement(&pending));
+        let qualifier = pt("CRP", "CRP", "2026-03-03", "<3", "c.md");
+        assert!(is_measurement(&qualifier));
+    }
+
+    #[test]
+    fn tracks_latest_and_earlier_abnormal() {
+        let mut old = pt("AST", "LFTs", "2023-12-16", "52", "a.md");
+        old.flag = Some("HIGH".into());
+        let mut now = pt("AST", "LFTs", "2026-12-08", "26", "b.md");
+        assert_eq!(abnormal_status(&[old.clone(), now.clone()]), (false, true));
+        now.flag = Some("LOW".into());
+        assert_eq!(abnormal_status(&[old.clone(), now.clone()]), (true, true));
+        assert_eq!(abnormal_status(&[now]), (true, false));
+        let clean = pt("AST", "LFTs", "2026-12-08", "26", "b.md");
+        assert_eq!(abnormal_status(&[clean]), (false, false));
     }
 }

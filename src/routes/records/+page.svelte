@@ -24,6 +24,10 @@
     test_name: string; category: string | null; n: number;
     latest_date: string; latest_value_text: string | null;
     latest_value_num: number | null; unit: string | null; flag: string | null;
+    /** A result on the latest date was flagged out of range. */
+    abnormal_latest: boolean;
+    /** An earlier result was flagged out of range. */
+    abnormal_earlier: boolean;
   }
   interface LabPoint {
     result_date: string; value_num: number | null; value_text: string | null;
@@ -296,16 +300,24 @@
         order: 0,
       },
     ];
-    if (hasRef) {
+    // Reference shading: a band between two bounds, or from a one-sided bound to the
+    // edge of the "normal" side (below an upper limit, above a lower limit).
+    const hasLow = series.some((p) => p.ref_low != null);
+    const hasHigh = series.some((p) => p.ref_high != null);
+    if (hasHigh) {
       ds.push({
         label: 'Ref high', data: at((p) => p.ref_high),
         borderColor: 'var(--amber-soft)', borderDash: [4, 4], pointRadius: 0,
-        backgroundColor: 'var(--amber-soft)', fill: '+1', tension: 0, order: 2,
+        backgroundColor: 'var(--amber-soft)', fill: hasLow ? '+1' : 'start',
+        tension: 0, order: 2,
       });
+    }
+    if (hasLow) {
       ds.push({
         label: 'Ref low', data: at((p) => p.ref_low),
         borderColor: 'var(--amber-soft)', borderDash: [4, 4], pointRadius: 0,
-        fill: false, tension: 0, order: 3,
+        backgroundColor: 'var(--amber-soft)', fill: hasHigh ? false : 'end',
+        tension: 0, order: 3,
       });
     }
     return ds;
@@ -460,7 +472,9 @@
             <div class="group-label">{group.name}</div>
             {#each group.tests as t (t.test_name)}
               <button class="record-item" class:active={selectedTest === t.test_name} onclick={() => selectTest(t.test_name)}>
-                <span class="record-title">{t.test_name}</span>
+                <span class="record-title">
+                  {t.test_name}{#if t.abnormal_latest}<span class="abn-dot now" title="Most recent result out of range"></span>{:else if t.abnormal_earlier}<span class="abn-dot resolved" title="Previously out of range; most recent result within range"></span>{/if}
+                </span>
                 <span class="lab-latest">
                   {t.latest_value_text ?? (t.latest_value_num ?? '')}{t.unit ? ' ' + t.unit : ''}
                   {#if t.flag}<span class="flag-badge">{t.flag}</span>{/if}
@@ -470,6 +484,12 @@
             {/each}
           </div>
         {/each}
+        {#if labTests.some((t) => t.abnormal_latest || t.abnormal_earlier)}
+          <div class="abn-legend">
+            <span><span class="abn-dot now"></span>Latest result out of range</span>
+            <span><span class="abn-dot resolved"></span>Previously out of range, now in range</span>
+          </div>
+        {/if}
       </aside>
 
       <section class="record-view">
@@ -478,7 +498,9 @@
         {:else}
           <div class="lab-head">
             <div>
-              <div class="lab-title">{selectedTestSummary.test_name}</div>
+              <div class="lab-title">
+                {selectedTestSummary.test_name}{#if selectedTestSummary.abnormal_latest}<span class="abn-dot now" title="Most recent result out of range"></span>{:else if selectedTestSummary.abnormal_earlier}<span class="abn-dot resolved" title="Previously out of range; most recent result within range"></span>{/if}
+              </div>
               {#if selectedTestSummary.category}<div class="lab-cat">{selectedTestSummary.category}</div>{/if}
             </div>
             <div class="lab-latest-big">
@@ -623,6 +645,13 @@
   .extract-errors summary { cursor:pointer; font-weight:600; }
   .extract-errors div { margin-top:4px; overflow-wrap:anywhere; }
   .flag-badge { font-size: 10px; font-weight: 700; color: var(--red-fg); background: var(--red-soft); padding: 1px 6px; border-radius: 8px; letter-spacing: 0.03em; align-self: center; }
+  /* Abnormal-result dot beside a test's name: orange = latest result out of range,
+     blue = an earlier result was out of range but the latest is within range. */
+  .abn-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 6px; vertical-align: middle; flex: none; }
+  .abn-dot.now { background: var(--coral); }
+  .abn-dot.resolved { background: var(--sky); }
+  .abn-legend { display: flex; flex-direction: column; gap: 4px; padding: 10px 10px 2px; font-size: 11px; color: var(--tm); line-height: 1.35; }
+  .abn-legend .abn-dot { margin: 0 6px 0 0; }
   .chart-caption { font-size: 11.5px; color: var(--tm); margin-top: 8px; text-align: center; }
 
   .lab-table { width: 100%; border-collapse: collapse; margin-top: 22px; font-size: 13px; }

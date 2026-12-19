@@ -137,6 +137,7 @@ import via calamine). Register new commands in `src-tauri/src/lib.rs`.
 - **Food vs fatigue is descriptive only**: mean fatigue on days an item was had / the day after,
   beside other tracked days. Same rule as Pacing — no scores, no forecasts.
 
+- **Labs reads `lab_results` through `load_consolidated`/`consolidate` in `commands/labs.rs`.** One analyte name, duplicate rows merged, placeholder rows (`—`, `pending`) dropped; a numeric value left in text (`70 ⚠`) and reference bounds left only in `ref_text` (`< 4`, `30–500`, or the band marked normal in a descriptive range) are recovered at read time, so fixes apply without re-extracting. A result is "out of range" only by its extracted `flag`: a test's dot is orange when the latest date has a flagged result, blue when only an earlier date does.
 - **Weekly summary: Rust owns the numbers, the model only writes prose.** `weekly.rs` builds
   `WeekMetrics` (scorecard vs the previous 8 weekly means, flagged at >= 1 SD; meds; food;
   exposures; new labs; changed vault notes; lag correlations with n shown) and the model
