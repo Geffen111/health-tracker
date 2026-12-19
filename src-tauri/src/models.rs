@@ -160,6 +160,12 @@ pub struct WatchCalibration {
     pub cal_date: String,
     pub cal_time: Option<String>,
     pub notes: Option<String>,
+    /// Cuff reading the watch was calibrated against, and the watch's own reading
+    /// just before recalibration (optional; used to anchor the BP adjustment).
+    pub cuff_systolic: Option<i64>,
+    pub cuff_diastolic: Option<i64>,
+    pub watch_systolic: Option<i64>,
+    pub watch_diastolic: Option<i64>,
 }
 
 // ── Blood Pressure ──

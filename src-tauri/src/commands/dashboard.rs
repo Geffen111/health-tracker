@@ -1,3 +1,4 @@
+use crate::commands::blood_pressure;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tauri::State;
@@ -118,7 +119,8 @@ struct WindowAgg {
     bp_dia: Option<f64>,
 }
 
-async fn window_agg(pool: &SqlitePool, offset: &str) -> Result<WindowAgg, String> {
+async fn window_agg(pool: &SqlitePool, days: i64) -> Result<WindowAgg, String> {
+    let offset = format!("-{} days", days);
     // One pass over daily_logs for every daily-sourced metric in the window.
     let row: (
         Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>,
@@ -138,19 +140,24 @@ async fn window_agg(pool: &SqlitePool, offset: &str) -> Result<WindowAgg, String
          AVG(activity_calories) \
          FROM daily_logs WHERE log_date >= date('now', ?)",
     )
-    .bind(offset)
+    .bind(&offset)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    // Blood pressure lives in its own per-reading table.
-    let bp: (Option<f64>, Option<f64>) = sqlx::query_as(
-        "SELECT AVG(systolic), AVG(diastolic) FROM blood_pressure WHERE log_date >= date('now', ?)",
-    )
-    .bind(offset)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    // Blood pressure lives in its own per-reading table. Average the calibration-adjusted
+    // series, the same one the Cardio chart and weekly summary use.
+    let cutoff = (chrono::Local::now().date_naive() - chrono::Duration::days(days.max(0)))
+        .format("%Y-%m-%d")
+        .to_string();
+    let series = blood_pressure::load_bp_series(pool).await?;
+    let (mut sys_sum, mut dia_sum, mut n) = (0.0f64, 0.0f64, 0.0f64);
+    for r in series.adjusted.iter().filter(|r| r.log_date.as_str() >= cutoff.as_str()) {
+        sys_sum += r.systolic;
+        dia_sum += r.diastolic;
+        n += 1.0;
+    }
+    let bp = if n > 0.0 { (Some(sys_sum / n), Some(dia_sum / n)) } else { (None, None) };
 
     Ok(WindowAgg {
         sleep: row.0,
@@ -173,10 +180,10 @@ async fn window_agg(pool: &SqlitePool, offset: &str) -> Result<WindowAgg, String
 /// "Rolling averages" block).
 #[tauri::command]
 pub async fn get_rolling_averages(pool: State<'_, SqlitePool>) -> Result<Vec<RollingMetric>, String> {
-    let w7 = window_agg(&pool, "-7 days").await?;
-    let w30 = window_agg(&pool, "-30 days").await?;
-    let w60 = window_agg(&pool, "-60 days").await?;
-    let w90 = window_agg(&pool, "-90 days").await?;
+    let w7 = window_agg(&pool, 7).await?;
+    let w30 = window_agg(&pool, 30).await?;
+    let w60 = window_agg(&pool, 60).await?;
+    let w90 = window_agg(&pool, 90).await?;
     let windows = [&w7, &w30, &w60, &w90];
 
     // Each metric names its per-window extractor once; we then fan it across the 4 windows.

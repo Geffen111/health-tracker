@@ -901,7 +901,7 @@ How to read the data:
 - correlations: Pearson r of fatigue against a measure over the last {cd} days (lag 0 = same day, lag 1 = the measure from the day before). Only pairs with |r| >= 0.3 are listed, out of correlations_tested. Describe them tentatively with n, as associations, never as causes.
 - new_lab_results: results newly noticed in the records vault (from the last lab extraction); vault_changes: notes added or edited this week (titles only). If vault_changes contains a pathology note but new_lab_results is empty, say the results may not have been extracted yet (Records page → Labs).
 {food_note}
-- Blood pressure (sys/dia) comes from a watch calibrated against a cuff, and each calibration shifts every later watch reading by the cuff's error that day. The figures given are already adjusted to remove those shifts, so treat them as comparable across weeks.
+- Blood pressure (sys/dia) comes from a watch recalibrated against a cuff. The figures given have been adjusted to line up with that cuff reference across calibrations, so treat them as comparable across weeks.
 
 Important: in this person's log, exertion (steps, activity hours, activity load) has shown no measurable correlation with the NEXT day's fatigue, and low activity tends to FOLLOW a bad day rather than precede one. Do not claim that an activity level caused or predicts a crash. Do not forecast next week. Do not diagnose or recommend treatment changes; for medication or results, suggest raising things with their clinician rather than acting.
 

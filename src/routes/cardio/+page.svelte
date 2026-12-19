@@ -9,6 +9,7 @@
   import { recallView, rememberView, oneOf } from '$lib/viewState';
   import { features } from '$lib/stores/features.svelte';
   import { dailyAverages, type BpSeries } from '$lib/bpCorrection';
+  import { showToast } from '$lib/stores/toast.svelte';
 
   let today = $state(todayISO());
   let nowTime = new Date().toTimeString().slice(0, 5);
@@ -29,6 +30,12 @@
   let calHistory = $state<any[]>([]);
   let calDate = $state(today);
   let calTime = $state(nowTime);
+  // Optional readings taken at the calibration (cuff it was calibrated against, and the
+  // watch's reading just before). Recorded, they anchor the adjustment directly.
+  let calCuffSys = $state('');
+  let calCuffDia = $state('');
+  let calWatchSys = $state('');
+  let calWatchDia = $state('');
 
   let nTime = $state('');
   let nSys = $state('');
@@ -289,11 +296,30 @@
   let calPct = $derived(calDays != null ? Math.min(100, Math.round((calDays / 30) * 100)) : 0);
 
   async function logCalibration() {
+    const num = (v: string): number | null => {
+      const n = parseInt(v, 10);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const cuffS = num(calCuffSys), cuffD = num(calCuffDia);
+    const watchS = num(calWatchSys), watchD = num(calWatchDia);
+    if ((cuffS == null) !== (cuffD == null)) {
+      showToast('Enter both cuff numbers, or leave both blank', 'error');
+      return;
+    }
+    if ((watchS == null) !== (watchD == null)) {
+      showToast('Enter both watch numbers, or leave both blank', 'error');
+      return;
+    }
     try {
       await invoke('log_watch_calibration', {
         calDate: calDate || null,
         calTime: calTime || null,
+        cuffSystolic: cuffS,
+        cuffDiastolic: cuffD,
+        watchSystolic: watchS,
+        watchDiastolic: watchD,
       });
+      calCuffSys = ''; calCuffDia = ''; calWatchSys = ''; calWatchDia = '';
       await Promise.all([loadCal(), loadHistory()]);
       banner = true;
       setTimeout(() => banner = false, 3000);
@@ -437,7 +463,7 @@
     </div>
     <div class="hist-controls">
       {#if histMetric === 'bp' && features.health_sync}
-        <div class="seg" title="Adjusted removes the jumps each cuff calibration puts into the watch's readings">
+        <div class="seg" title="Adjusted lines the watch readings up with your cuff readings across calibrations">
           <button class="seg-btn" class:active={bpAdjusted} onclick={() => bpAdjusted = true}>Adjusted</button>
           <button class="seg-btn" class:active={!bpAdjusted} onclick={() => bpAdjusted = false}>As measured</button>
         </div>
@@ -463,10 +489,10 @@
   </div>
   {#if histMetric === 'bp' && bpAdjusted && features.health_sync}
     <div class="hist-note">
-      Each calibration sets the watch against the cuff, and the cuff's own error that day carries
-      into every watch reading until the next one. The step at each calibration (median of the week
-      after vs the week before) is taken out, and the whole series keeps its overall average, so no
-      one calibration counts as the true one. Cuff readings are shown as taken.
+      Watch readings are aligned to one smooth trend with your cuff readings as the reference: each
+      calibration period's watch level is shifted to match it. A cuff reading counts for more than a
+      watch day, the cuff and watch readings recorded at a calibration anchor that step directly, and
+      watch rows that duplicate a cuff reading are left out. Cuff readings are shown as taken.
       {#if bpShifts.length}
         <span class="hist-shifts">
           {#each bpShifts as p}
@@ -506,6 +532,16 @@
         Log
       </button>
     </div>
+    <div class="cal-entry" title="Optional: the cuff reading you calibrated against and the watch's reading just before. Recording these anchors the chart's calibration adjustment directly instead of estimating the step from your readings.">
+      <span class="cal-label">Cuff</span>
+      <input bind:value={calCuffSys} class="cal-input xs" placeholder="Sys" inputmode="numeric" aria-label="Cuff systolic" />
+      <span class="cal-slash">/</span>
+      <input bind:value={calCuffDia} class="cal-input xs" placeholder="Dia" inputmode="numeric" aria-label="Cuff diastolic" />
+      <span class="cal-label">Watch</span>
+      <input bind:value={calWatchSys} class="cal-input xs" placeholder="Sys" inputmode="numeric" aria-label="Watch systolic before calibration" />
+      <span class="cal-slash">/</span>
+      <input bind:value={calWatchDia} class="cal-input xs" placeholder="Dia" inputmode="numeric" aria-label="Watch diastolic before calibration" />
+    </div>
   </div>
 </div>
 
@@ -516,6 +552,11 @@
       {#each calHistory as c}
         <div class="cal-history-row">
           <span class="cal-history-date">{formatDateLong(c.cal_date)}</span>
+          {#if (c.cuff_systolic && c.cuff_diastolic) || (c.watch_systolic && c.watch_diastolic)}
+            <span class="cal-history-vals">
+              {#if c.cuff_systolic && c.cuff_diastolic}cuff {c.cuff_systolic}/{c.cuff_diastolic}{/if}{#if c.cuff_systolic && c.cuff_diastolic && c.watch_systolic && c.watch_diastolic} · {/if}{#if c.watch_systolic && c.watch_diastolic}watch {c.watch_systolic}/{c.watch_diastolic}{/if}
+            </span>
+          {/if}
           <span class="cal-history-time">{c.cal_time ?? '--:--'}</span>
           <button class="cal-history-del" onclick={() => deleteCal(c.id)} aria-label="Delete calibration entry">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -613,8 +654,11 @@
   .hist-shifts { display:flex; flex-wrap:wrap; gap:6px; margin-top:7px; }
   .hist-shift { font-size:11px; font-weight:700; color:var(--ts); background:var(--inset); border:1px solid var(--border); border-radius:999px; padding:2px 9px; font-variant-numeric:tabular-nums; }
   .hist-empty { height:100%; display:flex; align-items:center; justify-content:center; color:var(--tm); font-size:13px; }
-  .cal-entry { display:flex; align-items:center; gap:8px; }
+  .cal-entry { display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+  .cal-label { font-size:11px; font-weight:600; color:var(--tm); }
+  .cal-slash { color:var(--tm); }
   .cal-input { background:var(--inset); border:1px solid var(--border); border-radius:9px; padding:8px 10px; font-size:12.5px; color:var(--tp); font-variant-numeric:tabular-nums; }
+  .cal-input.xs { width:54px; text-align:center; padding:8px 6px; }
   .cal-btn { display:inline-flex; align-items:center; gap:7px; background:var(--accent); color:#fff; border:none; border-radius:999px; padding:10px 18px; font-size:13px; font-weight:700; cursor:pointer; }
 
   .cal-history-card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:18px 22px; box-shadow:var(--shadow); margin-top:16px; }
@@ -624,6 +668,7 @@
   .cal-history-row:last-child { border-bottom:none; }
   .cal-history-date { font-size:13px; color:var(--tp); font-weight:600; flex:1; }
   .cal-history-time { font-size:12.5px; color:var(--ts); font-variant-numeric:tabular-nums; }
+  .cal-history-vals { font-size:11.5px; color:var(--ts); font-variant-numeric:tabular-nums; white-space:nowrap; }
   .cal-history-del { width:26px; height:26px; border-radius:50%; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; }
   .cal-history-del:hover { color:var(--red); }
 </style>
