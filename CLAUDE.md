@@ -88,11 +88,16 @@ import via calamine). Register new commands in `src-tauri/src/lib.rs`.
   second reading, not a correction. Readings are displayed in `time_taken` order; `reading_num`
   is only an identity key.
 - **BP is calibration-adjusted for analysis**, in one place: `load_bp_series` in
-  `commands/blood_pressure.rs`, used by the Cardio chart (default; "As measured" toggle) and the
-  weekly summary. Each
-  `watch_calibration` shifts every later watch reading by the cuff's error that day; the step
-  (median of 7 days after vs 7 before, >= 3 days each side) is removed and the series re-centred
-  on its overall mean. Only `source = 'watch'` rows move; the stored readings are never changed.
+  `commands/blood_pressure.rs`, used by the Cardio chart (default; "As measured" toggle), the
+  weekly summary and the dashboard BP averages. Model: a smooth true-BP trend (penalised
+  piecewise-linear spline, knots every 30 days) plus one watch `bias_p` per calibration
+  period, fit by Huber-robust least squares. Cuff (manual) readings are the absolute
+  reference (weighted x5) and recorded calibration readings (`cuff_*` / `watch_*` on
+  `watch_calibration`) anchor the step directly; watch rows that exactly duplicate a cuff
+  reading on the same date are dropped as exported copies. Adjusted watch reading = raw −
+  bias_p. With no cuff readings at all the biases are centred on their reading-weighted mean
+  so the raw watch mean is kept. Only `source = 'watch'` rows move; stored readings never
+  change. There is no re-extraction — this is all read-time.
 - **View settings persist via `$lib/viewState.ts`** (localStorage, key `view:<page>`): a page
   reads `recallView()` at init and writes `rememberView()` from an `$effect`. Chart ranges,
   metric picks, tabs — never data. Validate recalled values (`oneOf`) since options change.
