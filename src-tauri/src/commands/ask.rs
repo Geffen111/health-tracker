@@ -43,15 +43,17 @@ medication_doses(id, medication_id, log_date, time_taken, dose_amount REAL, note
 blood_pressure(id, log_date, reading_num, time_taken, systolic INTEGER, diastolic INTEGER, pulse INTEGER, notes, source)  -- source: 'watch' if synced from the watch, else the device name typed in, or NULL
   - multiple readings per day (reading_num). A "deleted" reading has notes='DELETED' and null systolic/diastolic.
 
-activity_categories(id, name, energy_weight REAL, load_group TEXT, sort_order INTEGER)   -- e.g. 'Movement & outdoors', 'Care & family', 'Sleep & rest'
+activity_categories(id, name, physical_score INTEGER 0-5, social_score 0-5, cognitive_score 0-5, sensory_score 0-5, sort_order INTEGER)   -- e.g. 'Movement & outdoors', 'Care & family', 'Sleep & rest'; 0 = that area draws no load
 activity_types(id, name, category_id, default_energy_cost TEXT 'Low'|'Medium'|'High', default_exertion INTEGER 0-5, archived INTEGER 0|1)
-activity_log(id, log_date, activity_type_id, duration_hours REAL, energy_cost, exertion INTEGER 0-5, notes)
+activity_log(id, log_date, activity_type_id, secondary_type_id, duration_hours REAL, energy_cost, exertion INTEGER 0-5, physical_score, social_score, cognitive_score, sensory_score, notes)
   - join activity_log.activity_type_id = activity_types.id = activity_categories.id for names/categories.
-  - "activity load" = duration_hours * activity_categories.energy_weight *
-    (effective exertion factor: 0=0.0 for Sleep/no-load, 1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0), using activity_log.exertion when set and otherwise the type default. There is no stored risk score or crash
+  - secondary_type_id is an optional second activity in the same time block; hours belong to the primary activity.
+  - the *_score columns are optional per-occurrence overrides (0-5); NULL means use the category scores (a secondary activity takes the higher score per area).
+  - "activity load" is the sum over the four areas (physical, social, cognitive, sensory) of
+    duration_hours * area factor * exertion factor, where both use the same curve: 0=0.0, 1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0; exertion uses activity_log.exertion when set and otherwise the type default (Sleep is 0). There is no stored risk score or crash
     prediction: PEM = post-exertional malaise, but this log holds only what was observed.
-activity_slots(log_date, slot_index INTEGER 0..47, activity_type_id, exertion INTEGER 0-5 nullable, applied_exertion INTEGER 0-5 NOT NULL)
-  -- exertion is the optional user override; applied_exertion is the value actually used and snapshotted at write time. Sleep is always 0.
+activity_slots(log_date, slot_index INTEGER 0..47, activity_type_id, exertion INTEGER 0-5 nullable, applied_exertion INTEGER 0-5 NOT NULL, secondary_type_id nullable, physical_score, social_score, cognitive_score, sensory_score nullable)
+  -- exertion is the optional user override; applied_exertion is the value actually used and snapshotted at write time. Sleep is always 0. secondary_type_id / *_score mirror activity_log.
   - optional 30-minute time-of-day blocks (slot_index 0 = 00:00-00:30, 12 = 06:00-06:30, ..., 47 = 23:30-24:00). Their totals are already rolled up into activity_log (0.5 h per slot), so use activity_log for daily hours/load and activity_slots only for time-of-day questions.
 activity_fatigue_ratings(log_date, slot_index INTEGER 0..47, rating REAL)
   - optional intraday fatigue ratings (0.0-10.0) anchored to a 30-minute time slot on the Activity page (distinct from daily_logs.fatigue_rating).

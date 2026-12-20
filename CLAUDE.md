@@ -56,15 +56,20 @@ import via calamine). Register new commands in `src-tauri/src/lib.rs`.
   link from one page to another lands on the same day. Link across with `dateHref()`.
   The date between the arrows is a `<DayPicker onpick={goDay}>` (opens a calendar); each page
   has one `goDay(date)` that the arrows and the picker both go through.
-- **Activity load has one definition, in two places.** `LOAD_EXPR`/`load_expr()`/`BUCKET_EXPR` in
-  `commands/pacing.rs` and `computeDayLoad` in `src/lib/load.ts` must stay in step:
-  hours x `activity_categories.energy_weight` x the effective 1–5 exertion factor
-  (1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0), bucketed by the category's `load_group` column. The
-  effective exertion is `activity_log.exertion`; slot-based days take it from
-  `activity_slots.applied_exertion` (a snapshot of the override or type default when the slot
-  was last written). Legacy
-  Low/Medium/High maps to 2/3/5 only for migrations/imports; new code reads exertion. Never
-  re-derive the bucket from the category name.
+- **Activity load has one definition, in two places.** `area_load_expr()`/`load_expr()`/
+  `SECONDARY_JOINS` in `commands/pacing.rs` (also used by `weekly.rs` and `activity.rs`), the slot
+  load in `activity_xlsx.rs`, and `computeDayLoad`/`areaScores` in `src/lib/load.ts` must stay in
+  step. Load is four areas — physical, social, cognitive, sensory:
+  `load_area = hours x area-score factor x exertion factor`, total = sum of the four. Both use the
+  same factor curve (0=0.0, 1=0.5, 2=0.7, 3=1.0, 4=1.5, 5=2.0). Area scores are 0–5 per category
+  (`activity_categories.*_score`, edited on the Activity page); a log row with `secondary_type_id`
+  takes the **higher** of the primary and secondary category scores per area (hours stay with the
+  primary), and an explicit row-level `*_score` overrides that for the one occurrence. NULL
+  overrides follow the category scores. The effective exertion is `activity_log.exertion`;
+  slot-based days carry it in `activity_slots.applied_exertion` (a snapshot of the override or type
+  default when the slot was last written). Legacy Low/Medium/High maps to 2/3/5 only for
+  migrations/imports; new code reads exertion. Sleep is exertion 0 → factor 0 → no load. Never
+  bucket by the category name.
 - **Nothing predicts forward.** The PEM risk model and its next-day fatigue estimate were
   removed in migration 20240622 after measuring no better than a constant (see PLAN.md).
   Exertion has no measurable correlation with the next day's fatigue in this log, and low

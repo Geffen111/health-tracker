@@ -349,9 +349,11 @@ async fn load_days(
          FROM activity_log al
          JOIN activity_types at ON al.activity_type_id = at.id
          JOIN activity_categories ac ON at.category_id = ac.id
+         {secondary}
          WHERE al.log_date >= ? AND al.log_date <= ?
          GROUP BY al.log_date",
-        load = pacing::load_expr()
+        load = pacing::load_expr(),
+        secondary = pacing::SECONDARY_JOINS
     );
     let loads: Vec<(String, f64, f64)> = sqlx::query_as(&sql)
         .bind(&f).bind(&t)

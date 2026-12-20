@@ -30,7 +30,25 @@ struct RangeSlotRow {
     activity_name: String,
     category_name: String,
     exertion: i64,
-    energy_weight: Option<f64>,
+    phys_primary: i64,
+    soc_primary: i64,
+    cog_primary: i64,
+    sens_primary: i64,
+    phys_secondary: Option<i64>,
+    soc_secondary: Option<i64>,
+    cog_secondary: Option<i64>,
+    sens_secondary: Option<i64>,
+    score_physical: Option<i64>,
+    score_social: Option<i64>,
+    score_cognitive: Option<i64>,
+    score_sensory: Option<i64>,
+}
+
+/// Effective area score for one slot: explicit slot override wins, else the higher of
+/// the primary and secondary categories (mirrors `pacing.rs` and `load.ts`).
+fn effective_area_score(override_: Option<i64>, primary: i64, secondary: Option<i64>) -> f64 {
+    let score = override_.unwrap_or_else(|| primary.max(secondary.unwrap_or(0)));
+    exertion_factor(score)
 }
 
 #[derive(sqlx::FromRow)]
@@ -342,10 +360,17 @@ pub(crate) async fn build_activity_xlsx_bytes(
                        CASE LOWER(COALESCE(at.default_energy_cost, 'Medium'))
                          WHEN 'low' THEN 2 WHEN 'high' THEN 5 ELSE 3 END)
                 END AS exertion,
-                ac.energy_weight
+                ac.physical_score AS phys_primary, ac.social_score AS soc_primary,
+                ac.cognitive_score AS cog_primary, ac.sensory_score AS sens_primary,
+                ac2.physical_score AS phys_secondary, ac2.social_score AS soc_secondary,
+                ac2.cognitive_score AS cog_secondary, ac2.sensory_score AS sens_secondary,
+                s.physical_score AS score_physical, s.social_score AS score_social,
+                s.cognitive_score AS score_cognitive, s.sensory_score AS score_sensory
          FROM activity_slots s
          JOIN activity_types at ON at.id = s.activity_type_id
          JOIN activity_categories ac ON ac.id = at.category_id
+         LEFT JOIN activity_types at2 ON at2.id = s.secondary_type_id
+         LEFT JOIN activity_categories ac2 ON ac2.id = at2.category_id
          WHERE s.log_date >= ? AND s.log_date <= ?
          ORDER BY s.log_date, s.slot_index",
     )
@@ -378,7 +403,11 @@ pub(crate) async fn build_activity_xlsx_bytes(
             has_late = true;
         }
         let style = exertion_style(&r.category_name, &r.activity_name, r.exertion);
-        let load = 0.5 * r.energy_weight.unwrap_or(1.0) * exertion_factor(r.exertion);
+        let area_load = effective_area_score(r.score_physical, r.phys_primary, r.phys_secondary)
+            + effective_area_score(r.score_social, r.soc_primary, r.soc_secondary)
+            + effective_area_score(r.score_cognitive, r.cog_primary, r.cog_secondary)
+            + effective_area_score(r.score_sensory, r.sens_primary, r.sens_secondary);
+        let load = 0.5 * exertion_factor(r.exertion) * area_load;
         slots.insert(
             (r.log_date, r.slot_index),
             SlotCell { name: r.activity_name, style, load },
@@ -603,7 +632,7 @@ mod tests {
     #[tokio::test]
     async fn generated_xlsx_round_trips_through_calamine_with_days_and_fatigue() {
         let pool = pool().await;
-        sqlx::query("INSERT OR IGNORE INTO activity_categories (name, energy_weight, load_group) VALUES ('Sleep', 0.0, 'sensory')")
+        sqlx::query("INSERT OR IGNORE INTO activity_categories (name) VALUES ('Sleep')")
             .execute(&pool).await.unwrap();
         let sleep_cat: (i64,) = sqlx::query_as("SELECT id FROM activity_categories WHERE name = 'Sleep'")
             .fetch_one(&pool).await.unwrap();

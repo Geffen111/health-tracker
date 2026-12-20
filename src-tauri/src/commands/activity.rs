@@ -10,6 +10,14 @@ fn valid_exertion(value: i64) -> Result<i64, String> {
     }
 }
 
+fn valid_score(value: i64, area: &str) -> Result<i64, String> {
+    if (0..=5).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!("{} score must be between 0 and 5.", area))
+    }
+}
+
 fn is_sleep_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case("sleep")
 }
@@ -155,7 +163,8 @@ pub async fn get_activity_slots_for_date(
     date: String,
 ) -> Result<Vec<ActivitySlot>, String> {
     sqlx::query_as::<_, ActivitySlot>(
-        "SELECT log_date, slot_index, activity_type_id, exertion, applied_exertion
+        "SELECT log_date, slot_index, activity_type_id, exertion, applied_exertion, \
+                secondary_type_id, physical_score, social_score, cognitive_score, sensory_score \
          FROM activity_slots WHERE log_date = ? ORDER BY slot_index",
     )
     .bind(&date)
@@ -164,18 +173,37 @@ pub async fn get_activity_slots_for_date(
     .map_err(|e| e.to_string())
 }
 
-async fn write_activity_slot(
+/// Write one slot and rebuild the day's `activity_log` roll-up from all its slots.
+/// `secondary_type_id` names an optional second activity in the same half hour and the
+/// four `*_score` values are optional per-occurrence load overrides (0-5); NULL lets the
+/// category scores apply. Returns the day's rebuilt log rows.
+pub(crate) async fn write_activity_slot(
     pool: &SqlitePool,
     log_date: &str,
     slot_index: i64,
     activity_type_id: Option<i64>,
     exertion: Option<i64>,
+    secondary_type_id: Option<i64>,
+    physical_score: Option<i64>,
+    social_score: Option<i64>,
+    cognitive_score: Option<i64>,
+    sensory_score: Option<i64>,
 ) -> Result<Vec<ActivityEntry>, String> {
     if !(0..48).contains(&slot_index) {
         return Err(format!("Invalid slot_index: {} (expected 0..47).", slot_index));
     }
     if let Some(value) = exertion {
         valid_exertion(value)?;
+    }
+    for (value, area) in [
+        (physical_score, "Physical"),
+        (social_score, "Social"),
+        (cognitive_score, "Cognitive"),
+        (sensory_score, "Sensory"),
+    ] {
+        if let Some(v) = value {
+            valid_score(v, area)?;
+        }
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -195,19 +223,47 @@ async fn write_activity_slot(
             } else {
                 (exertion, exertion.unwrap_or(default_exertion))
             };
+            // A second activity must exist and differ from the primary one.
+            let secondary = match secondary_type_id {
+                Some(sid) if sid == tid => None,
+                Some(sid) => {
+                    let found: Option<(i64,)> =
+                        sqlx::query_as("SELECT id FROM activity_types WHERE id = ?")
+                            .bind(sid)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    if found.is_none() {
+                        return Err(format!("Secondary activity {} not found.", sid));
+                    }
+                    Some(sid)
+                }
+                None => None,
+            };
             sqlx::query(
-                "INSERT INTO activity_slots (log_date, slot_index, activity_type_id, exertion, applied_exertion)
-                 VALUES (?, ?, ?, ?, ?)
+                "INSERT INTO activity_slots (log_date, slot_index, activity_type_id, exertion, applied_exertion,
+                   secondary_type_id, physical_score, social_score, cognitive_score, sensory_score)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(log_date, slot_index) DO UPDATE SET
                    activity_type_id = excluded.activity_type_id,
                    exertion = excluded.exertion,
-                   applied_exertion = excluded.applied_exertion",
+                   applied_exertion = excluded.applied_exertion,
+                   secondary_type_id = excluded.secondary_type_id,
+                   physical_score = excluded.physical_score,
+                   social_score = excluded.social_score,
+                   cognitive_score = excluded.cognitive_score,
+                   sensory_score = excluded.sensory_score",
             )
             .bind(log_date)
             .bind(slot_index)
             .bind(tid)
             .bind(stored_override)
             .bind(applied_exertion)
+            .bind(secondary)
+            .bind(physical_score)
+            .bind(social_score)
+            .bind(cognitive_score)
+            .bind(sensory_score)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
@@ -223,6 +279,8 @@ async fn write_activity_slot(
     }
 
     // Rebuild the day's rolled-up rows in `activity_log` from its slots (0.5 h each).
+    // Secondary activity and per-slot score overrides are carried over so Pacing, the
+    // weekly summary and the dashboard compute the same load as the Activity page.
     sqlx::query("DELETE FROM activity_log WHERE log_date = ?")
         .bind(log_date)
         .execute(&mut *tx)
@@ -230,20 +288,25 @@ async fn write_activity_slot(
         .map_err(|e| e.to_string())?;
 
     sqlx::query(
-        "INSERT INTO activity_log (log_date, activity_type_id, duration_hours, energy_cost, exertion)
+        "INSERT INTO activity_log (log_date, activity_type_id, secondary_type_id, duration_hours, energy_cost, exertion,
+           physical_score, social_score, cognitive_score, sensory_score)
          SELECT src.log_date,
                 src.activity_type_id,
+                src.secondary_type_id,
                 COUNT(*) * 0.5,
                 CASE WHEN src.exertion <= 2 THEN 'Low' WHEN src.exertion = 3 THEN 'Medium' ELSE 'High' END,
-                src.exertion
+                src.exertion,
+                src.physical_score, src.social_score, src.cognitive_score, src.sensory_score
          FROM (
-           SELECT s.log_date, s.activity_type_id,
-                  s.applied_exertion AS exertion
+           SELECT s.log_date, s.activity_type_id, s.secondary_type_id,
+                  s.applied_exertion AS exertion,
+                  s.physical_score, s.social_score, s.cognitive_score, s.sensory_score
            FROM activity_slots s
            JOIN activity_types at ON at.id = s.activity_type_id
            WHERE s.log_date = ?
          ) AS src
-         GROUP BY src.log_date, src.activity_type_id, src.exertion",
+         GROUP BY src.log_date, src.activity_type_id, src.secondary_type_id, src.exertion,
+                  src.physical_score, src.social_score, src.cognitive_score, src.sensory_score",
     )
     .bind(log_date)
     .execute(&mut *tx)
@@ -268,8 +331,25 @@ pub async fn set_activity_slot(
     slot_index: i64,
     activity_type_id: Option<i64>,
     exertion: Option<i64>,
+    secondary_type_id: Option<i64>,
+    physical_score: Option<i64>,
+    social_score: Option<i64>,
+    cognitive_score: Option<i64>,
+    sensory_score: Option<i64>,
 ) -> Result<Vec<ActivityEntry>, String> {
-    write_activity_slot(&pool, &log_date, slot_index, activity_type_id, exertion).await
+    write_activity_slot(
+        &pool,
+        &log_date,
+        slot_index,
+        activity_type_id,
+        exertion,
+        secondary_type_id,
+        physical_score,
+        social_score,
+        cognitive_score,
+        sensory_score,
+    )
+    .await
 }
 
 // ── Intraday fatigue ratings (anchored to a 30-minute slot) ──
@@ -344,18 +424,7 @@ pub async fn set_activity_fatigue_rating(
 // refused while anything still points at the row, so a category can never be orphaned and a
 // logged day can never lose the activity it referenced.
 
-/// Load groups a category may contribute to. Anything else is rejected rather than silently
-/// stored, since `pacing.rs` matches on these exact values.
-const LOAD_GROUPS: [&str; 3] = ["physical", "cognitive", "sensory"];
 /// Energy costs an activity type may default to — the factors applied in `pacing.rs`.
-
-fn validate(value: &str, allowed: &[&str], field: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!("Invalid {}: '{}'. Expected one of {:?}.", field, value, allowed))
-    }
-}
 
 fn clean_name(name: &str) -> Result<String, String> {
     let n = name.trim();
@@ -363,6 +432,15 @@ fn clean_name(name: &str) -> Result<String, String> {
         return Err("Name cannot be empty.".into());
     }
     Ok(n.to_string())
+}
+
+/// The four load-area score arguments shared by category create/update.
+fn valid_area_scores(scores: [i64; 4]) -> Result<[i64; 4], String> {
+    let names = ["Physical", "Social", "Cognitive", "Sensory"];
+    for (i, &v) in scores.iter().enumerate() {
+        valid_score(v, names[i])?;
+    }
+    Ok(scores)
 }
 
 /// An activity type plus how many logged entries reference it, so the UI can show usage and
@@ -386,7 +464,7 @@ pub async fn list_activity_types_with_usage(
         "SELECT at.id, at.name, at.category_id, at.default_energy_cost, at.default_exertion, at.archived, \
                 CAST(COUNT(DISTINCT al.log_date) AS INTEGER) AS entry_count \
          FROM activity_types at \
-         LEFT JOIN activity_log al ON al.activity_type_id = at.id \
+         LEFT JOIN activity_log al ON al.activity_type_id = at.id OR al.secondary_type_id = at.id \
          GROUP BY at.id ORDER BY at.name",
     )
     .fetch_all(&*pool)
@@ -398,21 +476,31 @@ pub async fn list_activity_types_with_usage(
 pub async fn create_activity_category(
     pool: State<'_, SqlitePool>,
     name: String,
-    energy_weight: f64,
-    load_group: String,
+    physical_score: i64,
+    social_score: i64,
+    cognitive_score: i64,
+    sensory_score: i64,
 ) -> Result<i64, String> {
     let name = clean_name(&name)?;
-    validate(&load_group, &LOAD_GROUPS, "load group")?;
-    sqlx::query("INSERT INTO activity_categories (name, energy_weight, load_group) VALUES (?, ?, ?)")
-        .bind(&name).bind(energy_weight).bind(&load_group)
-        .execute(&*pool)
-        .await
-        .map(|r| r.last_insert_rowid())
-        .map_err(|e| if e.to_string().contains("UNIQUE") {
-            format!("A category called '{}' already exists.", name)
-        } else {
-            e.to_string()
-        })
+    let [physical_score, social_score, cognitive_score, sensory_score] =
+        valid_area_scores([physical_score, social_score, cognitive_score, sensory_score])?;
+    sqlx::query(
+        "INSERT INTO activity_categories (name, physical_score, social_score, cognitive_score, sensory_score)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&name)
+    .bind(physical_score)
+    .bind(social_score)
+    .bind(cognitive_score)
+    .bind(sensory_score)
+    .execute(&*pool)
+    .await
+    .map(|r| r.last_insert_rowid())
+    .map_err(|e| if e.to_string().contains("UNIQUE") {
+        format!("A category called '{}' already exists.", name)
+    } else {
+        e.to_string()
+    })
 }
 
 #[tauri::command]
@@ -420,20 +508,31 @@ pub async fn update_activity_category(
     pool: State<'_, SqlitePool>,
     id: i64,
     name: String,
-    energy_weight: f64,
-    load_group: String,
+    physical_score: i64,
+    social_score: i64,
+    cognitive_score: i64,
+    sensory_score: i64,
 ) -> Result<(), String> {
     let name = clean_name(&name)?;
-    validate(&load_group, &LOAD_GROUPS, "load group")?;
-    sqlx::query("UPDATE activity_categories SET name = ?, energy_weight = ?, load_group = ? WHERE id = ?")
-        .bind(&name).bind(energy_weight).bind(&load_group).bind(id)
-        .execute(&*pool)
-        .await
-        .map_err(|e| if e.to_string().contains("UNIQUE") {
-            format!("A category called '{}' already exists.", name)
-        } else {
-            e.to_string()
-        })?;
+    let [physical_score, social_score, cognitive_score, sensory_score] =
+        valid_area_scores([physical_score, social_score, cognitive_score, sensory_score])?;
+    sqlx::query(
+        "UPDATE activity_categories SET name = ?, physical_score = ?, social_score = ?, \
+         cognitive_score = ?, sensory_score = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(physical_score)
+    .bind(social_score)
+    .bind(cognitive_score)
+    .bind(sensory_score)
+    .bind(id)
+    .execute(&*pool)
+    .await
+    .map_err(|e| if e.to_string().contains("UNIQUE") {
+        format!("A category called '{}' already exists.", name)
+    } else {
+        e.to_string()
+    })?;
     Ok(())
 }
 
@@ -526,12 +625,12 @@ pub async fn set_activity_type_archived(
 pub async fn delete_activity_type(pool: State<'_, SqlitePool>, id: i64) -> Result<(), String> {
     let used: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM (
-           SELECT log_date FROM activity_log WHERE activity_type_id = ?
+           SELECT log_date FROM activity_log WHERE activity_type_id = ? OR secondary_type_id = ?
            UNION
-           SELECT log_date FROM activity_slots WHERE activity_type_id = ?
+           SELECT log_date FROM activity_slots WHERE activity_type_id = ? OR secondary_type_id = ?
          )",
     )
-        .bind(id).bind(id)
+        .bind(id).bind(id).bind(id).bind(id)
         .fetch_one(&*pool).await.map_err(|e| e.to_string())?;
     if used.0 > 0 {
         return Err(format!(
@@ -569,10 +668,10 @@ mod tests {
             .bind(walking.0).execute(&pool).await.unwrap();
 
         // Log 3 slots of Walking (1.5 h) and 1 slot of Phone (0.5 h) on 2026-10-02.
-        write_activity_slot(&pool, "2026-10-02", 12, Some(walking.0), None).await.unwrap();
-        write_activity_slot(&pool, "2026-10-02", 13, Some(walking.0), None).await.unwrap();
-        write_activity_slot(&pool, "2026-10-02", 14, Some(walking.0), None).await.unwrap();
-        let entries = write_activity_slot(&pool, "2026-10-02", 15, Some(phone.0), None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 12, Some(walking.0), None, None, None, None, None, None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 13, Some(walking.0), None, None, None, None, None, None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-02", 14, Some(walking.0), None, None, None, None, None, None).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-02", 15, Some(phone.0), None, None, None, None, None, None).await.unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].activity_type_id, walking.0);
         assert!((entries[0].duration_hours - 1.5).abs() < 1e-9);
@@ -582,14 +681,14 @@ mod tests {
         assert_eq!(entries[1].energy_cost.as_deref(), Some("Low"));
 
         // Reassign slot 14 from Walking to Phone -> 1.0 h each.
-        let entries = write_activity_slot(&pool, "2026-10-02", 14, Some(phone.0), None).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-02", 14, Some(phone.0), None, None, None, None, None, None).await.unwrap();
         let by_id = |id: i64| entries.iter().find(|e| e.activity_type_id == id).unwrap().duration_hours;
         assert!((by_id(walking.0) - 1.0).abs() < 1e-9);
         assert!((by_id(phone.0) - 1.0).abs() < 1e-9);
 
         // Clearing all slots removes that day's activity_log rows while leaving 2026-10-01 intact.
         for s in [12, 13, 14, 15] {
-            write_activity_slot(&pool, "2026-10-02", s, None, None).await.unwrap();
+            write_activity_slot(&pool, "2026-10-02", s, None, None, None, None, None, None, None).await.unwrap();
         }
         let remaining: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE log_date = '2026-10-02'")
             .fetch_one(&pool).await.unwrap();
@@ -605,8 +704,8 @@ mod tests {
         let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
             .fetch_one(&pool).await.unwrap();
 
-        write_activity_slot(&pool, "2026-10-03", 12, Some(walking.0), None).await.unwrap();
-        let entries = write_activity_slot(&pool, "2026-10-03", 13, Some(walking.0), Some(2)).await.unwrap();
+        write_activity_slot(&pool, "2026-10-03", 12, Some(walking.0), None, None, None, None, None, None).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-03", 13, Some(walking.0), Some(2), None, None, None, None, None).await.unwrap();
 
         assert_eq!(entries.len(), 2);
         let default_row = entries.iter().find(|e| e.exertion == 5).unwrap();
@@ -620,8 +719,8 @@ mod tests {
     #[tokio::test]
     async fn rejects_out_of_range_slot_index() {
         let pool = pool().await;
-        assert!(write_activity_slot(&pool, "2026-10-02", -1, None, None).await.is_err());
-        assert!(write_activity_slot(&pool, "2026-10-02", 48, None, None).await.is_err());
+        assert!(write_activity_slot(&pool, "2026-10-02", -1, None, None, None, None, None, None, None).await.is_err());
+        assert!(write_activity_slot(&pool, "2026-10-02", 48, None, None, None, None, None, None, None).await.is_err());
     }
 
     #[tokio::test]
@@ -651,13 +750,14 @@ mod tests {
         let pool = pool().await;
         let sleep: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Sleep'")
             .fetch_one(&pool).await.unwrap();
-        // Move Sleep temporarily into a high-weight category to verify Sleep adds 0 load regardless of category weight.
+        // Move Sleep temporarily into a high-score category to verify Sleep adds 0 load
+        // regardless of the category's area scores (exertion 0 -> factor 0).
         let movement: (i64,) = sqlx::query_as("SELECT id FROM activity_categories WHERE name = 'Movement & outdoors'")
             .fetch_one(&pool).await.unwrap();
         sqlx::query("UPDATE activity_types SET category_id = ? WHERE id = ?")
             .bind(movement.0).bind(sleep.0).execute(&pool).await.unwrap();
 
-        let entries = write_activity_slot(&pool, "2026-10-04", 0, Some(sleep.0), Some(4)).await.unwrap();
+        let entries = write_activity_slot(&pool, "2026-10-04", 0, Some(sleep.0), Some(4), None, None, None, None, None).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].exertion, 0);
 
@@ -666,8 +766,10 @@ mod tests {
              FROM activity_log al
              JOIN activity_types at ON al.activity_type_id = at.id
              JOIN activity_categories ac ON at.category_id = ac.id
+             {secondary}
              WHERE al.log_date = '2026-10-04'",
-            load = crate::commands::pacing::load_expr()
+            load = crate::commands::pacing::load_expr(),
+            secondary = crate::commands::pacing::SECONDARY_JOINS
         );
         let load: (f64,) = sqlx::query_as(&load_sql).fetch_one(&pool).await.unwrap();
         assert!(load.0.abs() < 1e-9, "Sleep load should be 0, got {}", load.0);
@@ -678,7 +780,7 @@ mod tests {
         let pool = pool().await;
         let walking: (i64,) = sqlx::query_as("SELECT id FROM activity_types WHERE name = 'Walking'")
             .fetch_one(&pool).await.unwrap();
-        write_activity_slot(&pool, "2026-10-05", 12, Some(walking.0), None).await.unwrap();
+        write_activity_slot(&pool, "2026-10-05", 12, Some(walking.0), None, None, None, None, None, None).await.unwrap();
 
         sqlx::query("UPDATE activity_types SET archived = 1 WHERE id = ?")
             .bind(walking.0).execute(&pool).await.unwrap();

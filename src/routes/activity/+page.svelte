@@ -5,7 +5,7 @@
   import { formatDateLong, todayISO, shiftISO, weekdayIndex } from '$lib/formatDate';
   import DayPicker from '$lib/components/DayPicker.svelte';
   import { dateFromUrl, pushDate } from '$lib/dateParam';
-  import { computeDayLoad } from '$lib/load';
+  import { computeDayLoad, areaScores, dominantArea, LOAD_AREAS, AREA_KEYS, type LoadMix } from '$lib/load';
   import { isImageFile, prepareImage } from '$lib/images';
   import { showToast } from '$lib/stores/toast.svelte';
   import { confirmAction } from '$lib/stores/confirm.svelte';
@@ -27,6 +27,13 @@
   // Optional per-slot override; absent means use the activity type's default.
   let appliedMap = $state<Record<number, number>>({});
   let exertionMap = $state<Record<number, number>>({});
+  // Optional second activity in the same slot; load takes the higher score per area.
+  let secondaryMap = $state<Record<number, number>>({});
+  // Explicit per-slot load scores (0-5); absent areas follow the category/secondary scores.
+  let scoreMap = $state<Record<number, Partial<LoadMix>>>({});
+  // Slot whose load-mix panel is open, and the slot whose secondary-activity picker is open.
+  let mixOpen = $state<number | null>(null);
+  let secondPick = $state<number | null>(null);
   // Inserted Fatigue Rating rows anchored to a slot_index (does not take up a timeslot).
   let fatigueMap = $state<Record<number, string>>({});
   let showOvernight = $state(false);
@@ -75,10 +82,8 @@
     return `${h12}:${mins} ${ampm}`;
   }
 
-  function loadGroupColor(group: string | null | undefined): string {
-    if (group === 'physical') return 'var(--accent)';
-    if (group === 'cognitive') return 'var(--peri)';
-    return 'var(--amber)';
+  function areaColor(area: string | null | undefined): string {
+    return LOAD_AREAS.find((a) => a.key === area)?.color ?? 'transparent';
   }
 
   function legacyExertion(cost: unknown): number {
@@ -111,6 +116,32 @@
     return slotExertion(slotIdx) ?? appliedMap[slotIdx] ?? effectiveTypeExertion(actType);
   }
 
+  function slotScores(slotIdx: number): LoadMix {
+    const typeId = slotMap[slotIdx];
+    const actType = typeId != null ? getType(typeId) : undefined;
+    const secType = secondaryMap[slotIdx] != null ? getType(secondaryMap[slotIdx]) : undefined;
+    return areaScores(actType, secType, categories, scoreMap[slotIdx] ?? null);
+  }
+
+  function slotAreaColor(slotIdx: number): string {
+    return areaColor(dominantArea(slotScores(slotIdx)));
+  }
+
+  function entryOverrides(entry: any): Partial<LoadMix> {
+    const o: Partial<LoadMix> = {};
+    for (const key of AREA_KEYS) {
+      const v = entry[`${key}_score`];
+      if (v != null) o[key] = Number(v);
+    }
+    return o;
+  }
+
+  function entryMix(entry: any): LoadMix {
+    const t = getType(entry.activity_type_id);
+    const sec = entry.secondary_type_id != null ? getType(entry.secondary_type_id) : undefined;
+    return areaScores(t, sec, categories, entryOverrides(entry));
+  }
+
   function energyTier(actType: any | undefined, cat: any | undefined, applied: number | null): '' | 'tier-low' | 'tier-medium' | 'tier-high' | 'tier-sleep' {
     if (!actType) return '';
     if (cat?.name?.toLowerCase().includes('sleep') || isNoExertionType(actType)) return 'tier-sleep';
@@ -131,11 +162,6 @@
   let showManage = $state(false);
   let typeUsage = $state<any[]>([]);
   let manageError = $state('');
-  const LOAD_GROUPS = [
-    { value: 'physical',  label: 'Physical' },
-    { value: 'cognitive', label: 'Cognitive' },
-    { value: 'sensory',   label: 'Sensory / social' },
-  ];
   const EXERTIONS = [
     { value: 1, label: '1 · Very light' },
     { value: 2, label: '2 · Light' },
@@ -149,8 +175,10 @@
   ];
 
   let newCatName = $state('');
-  let newCatWeight = $state('1.0');
-  let newCatGroup = $state('physical');
+  let newCatPhys = $state(0);
+  let newCatSoc = $state(0);
+  let newCatCog = $state(0);
+  let newCatSen = $state(0);
   let newTypeName = $state('');
   let newTypeCatId = $state<number | null>(null);
   let newTypeExertion = $state(3);
@@ -177,7 +205,7 @@
     const date = selectedDate;
     const [dayEntries, daySlots, dayFatigues] = await Promise.all([
       invoke<any[]>('get_activities_for_date', { date }),
-      invoke<{ log_date: string; slot_index: number; activity_type_id: number; exertion?: number | null; applied_exertion?: number | null }[]>('get_activity_slots_for_date', { date }),
+      invoke<{ log_date: string; slot_index: number; activity_type_id: number; exertion?: number | null; applied_exertion?: number | null; secondary_type_id?: number | null; physical_score?: number | null; social_score?: number | null; cognitive_score?: number | null; sensory_score?: number | null }[]>('get_activity_slots_for_date', { date }),
       invoke<{ log_date: string; slot_index: number; rating: number }[]>('get_activity_fatigue_for_date', { date }),
     ]);
     if (date !== selectedDate) return;
@@ -192,6 +220,19 @@
     }
     exertionMap = eMap;
     appliedMap = Object.fromEntries(daySlots.filter(s => s.applied_exertion != null).map(s => [s.slot_index, s.applied_exertion!]));
+    const secMap: Record<number, number> = {};
+    const ovMap: Record<number, Partial<LoadMix>> = {};
+    for (const s of daySlots) {
+      if (s.secondary_type_id != null) secMap[s.slot_index] = s.secondary_type_id;
+      const o: Partial<LoadMix> = {};
+      for (const key of AREA_KEYS) {
+        const v = s[`${key}_score`];
+        if (v != null) o[key] = Number(v);
+      }
+      if (Object.keys(o).length) ovMap[s.slot_index] = o;
+    }
+    secondaryMap = secMap;
+    scoreMap = ovMap;
     const fMap: Record<number, string> = {};
     for (const f of dayFatigues) fMap[f.slot_index] = f.rating.toFixed(1);
     fatigueMap = fMap;
@@ -211,30 +252,50 @@
   let totalEntryHours = $derived(entries.reduce((sum, e) => sum + (Number(e.duration_hours) || 0), 0));
   let isLegacyDay = $derived(filledCount === 0 && entries.length > 0);
 
-  function setSlot(
+  function commitSlot(
     slotIndex: number,
     activityTypeId: number | null,
     exertion: number | null = null,
-    appliedOverride?: number,
+    secondaryTypeId: number | null = null,
+    overrides: Partial<LoadMix> | null = null,
   ) {
     const date = selectedDate;
+    const prevType = slotMap[slotIndex] ?? null;
+    const sendSecondary = activityTypeId != null && secondaryTypeId != null && secondaryTypeId !== activityTypeId ? secondaryTypeId : null;
     const next = { ...slotMap };
     const nextExertions = { ...exertionMap };
-    const applied = { ...appliedMap };
+    const nextApplied = { ...appliedMap };
+    const nextSecondary = { ...secondaryMap };
+    const nextScores = { ...scoreMap };
     if (activityTypeId == null) {
       delete next[slotIndex];
       delete nextExertions[slotIndex];
-      delete applied[slotIndex];
+      delete nextApplied[slotIndex];
+      delete nextSecondary[slotIndex];
+      delete nextScores[slotIndex];
     } else {
       next[slotIndex] = activityTypeId;
       if (exertion == null) delete nextExertions[slotIndex];
       else nextExertions[slotIndex] = exertion;
-      applied[slotIndex] = exertion ?? appliedOverride ?? effectiveTypeExertion(getType(activityTypeId));
+      nextApplied[slotIndex] = exertion ?? effectiveTypeExertion(getType(activityTypeId));
+      if (sendSecondary == null) delete nextSecondary[slotIndex];
+      else nextSecondary[slotIndex] = sendSecondary;
+      if (overrides && Object.keys(overrides).length) nextScores[slotIndex] = { ...overrides };
+      else delete nextScores[slotIndex];
     }
     slotMap = next;
     exertionMap = nextExertions;
-    appliedMap = applied;
+    appliedMap = nextApplied;
+    secondaryMap = nextSecondary;
+    scoreMap = nextScores;
+    if (activityTypeId == null) {
+      if (mixOpen === slotIndex) mixOpen = null;
+    }
+    if (secondPick === slotIndex && (activityTypeId == null || prevType !== activityTypeId || sendSecondary != null)) {
+      secondPick = null;
+    }
 
+    const ov = activityTypeId != null ? (overrides ?? {}) : {};
     saveChain = saveChain.then(async () => {
       try {
         const updated = await invoke<any[]>('set_activity_slot', {
@@ -242,6 +303,11 @@
           slotIndex,
           activityTypeId,
           exertion,
+          secondaryTypeId: sendSecondary,
+          physicalScore: ov.physical ?? null,
+          socialScore: ov.social ?? null,
+          cognitiveScore: ov.cognitive ?? null,
+          sensoryScore: ov.sensory ?? null,
         });
         if (date === selectedDate) entries = updated;
       } catch (e) {
@@ -254,7 +320,43 @@
   function setSlotExertion(slotIndex: number, value: string) {
     const typeId = slotMap[slotIndex];
     if (typeId == null) return;
-    setSlot(slotIndex, typeId, value === '' ? null : Number(value));
+    commitSlot(
+      slotIndex,
+      typeId,
+      value === '' ? null : Number(value),
+      secondaryMap[slotIndex] ?? null,
+      scoreMap[slotIndex] ?? null,
+    );
+  }
+
+  function setSlotSecondary(slotIndex: number, value: string) {
+    const typeId = slotMap[slotIndex];
+    if (typeId == null) return;
+    const sid = value === '' || value === FATIGUE_OPTION ? null : Number(value);
+    commitSlot(slotIndex, typeId, slotExertion(slotIndex), sid, scoreMap[slotIndex] ?? null);
+  }
+
+  function openSecondPicker(slotIndex: number) {
+    secondPick = slotIndex;
+    tick().then(() => {
+      const el = document.getElementById(`slot-second-${slotIndex}`) as HTMLSelectElement | null;
+      el?.focus();
+    });
+  }
+
+  function setMixScore(slotIndex: number, area: string, value: string) {
+    const typeId = slotMap[slotIndex];
+    if (typeId == null) return;
+    const next: Partial<LoadMix> = { ...(scoreMap[slotIndex] ?? {}) };
+    if (value === '') delete (next as Record<string, number>)[area];
+    else (next as Record<string, number>)[area] = Math.min(5, Math.max(0, Math.round(Number(value))));
+    commitSlot(slotIndex, typeId, slotExertion(slotIndex), secondaryMap[slotIndex] ?? null, next);
+  }
+
+  function resetMix(slotIndex: number) {
+    const typeId = slotMap[slotIndex];
+    if (typeId == null) return;
+    commitSlot(slotIndex, typeId, slotExertion(slotIndex), secondaryMap[slotIndex] ?? null, null);
   }
 
   // Pending debounced fatigue saves, keyed by `${date}|${slotIdx}`, so typing saves
@@ -296,7 +398,7 @@
       });
       return;
     }
-    setSlot(slotIdx, val ? Number(val) : null);
+    commitSlot(slotIdx, val ? Number(val) : null);
   }
 
   function queueFatigueDbWrite(date: string, slotIdx: number, rating: number | null) {
@@ -386,25 +488,30 @@
   }
 
   function saveCategory(cat: any) {
-    const weight = parseFloat(cat.energy_weight);
     return run(() => invoke('update_activity_category', {
       id: cat.id,
       name: cat.name,
-      energyWeight: isNaN(weight) ? 1 : weight,
-      loadGroup: cat.load_group,
+      physicalScore: Math.round(Number(cat.physical_score) || 0),
+      socialScore: Math.round(Number(cat.social_score) || 0),
+      cognitiveScore: Math.round(Number(cat.cognitive_score) || 0),
+      sensoryScore: Math.round(Number(cat.sensory_score) || 0),
     }));
   }
 
   function addCategory() {
-    const weight = parseFloat(newCatWeight);
     return run(async () => {
       await invoke('create_activity_category', {
         name: newCatName,
-        energyWeight: isNaN(weight) ? 1 : weight,
-        loadGroup: newCatGroup,
+        physicalScore: newCatPhys,
+        socialScore: newCatSoc,
+        cognitiveScore: newCatCog,
+        sensoryScore: newCatSen,
       });
       newCatName = '';
-      newCatWeight = '1.0';
+      newCatPhys = 0;
+      newCatSoc = 0;
+      newCatCog = 0;
+      newCatSen = 0;
     });
   }
 
@@ -648,7 +755,7 @@
       const exertion = isNoExertionType(t)
         ? 0
         : Number(entry.exertion ?? t?.default_exertion ?? legacyExertion(entry.energy_cost ?? t?.default_energy_cost));
-      const key = `${entry.activity_type_id}:${exertion}`;
+      const key = `${entry.activity_type_id}:${exertion}:${entry.secondary_type_id ?? 0}:${entry.physical_score ?? ''}:${entry.social_score ?? ''}:${entry.cognitive_score ?? ''}:${entry.sensory_score ?? ''}`;
       const current = byKey.get(key) ?? { ...entry, exertion, duration_hours: 0 };
       current.duration_hours += Number(entry.duration_hours) || 0;
       byKey.set(key, current);
@@ -657,10 +764,19 @@
   });
 
   let loadBuckets = $derived.by(() => {
-    const { phys, cog, sens, total } = computeDayLoad(entries, activityTypes, categories);
-    const scale = Math.max(total > 0 ? Math.max(phys, cog, sens) : 1, 0.001);
+    const { physical, social, cognitive, sensory, total } = computeDayLoad(entries, activityTypes, categories);
+    const scale = Math.max(total > 0 ? Math.max(physical, social, cognitive, sensory) : 1, 0.001);
     const pct = (v: number) => Math.round((v / scale) * 100) + '%';
-    return { phys, cog, sens, total, physPct: pct(phys), cogPct: pct(cog), sensPct: pct(sens) };
+    const values: Record<string, number> = { physical, social, cognitive, sensory };
+    const pcts: Record<string, string> = {
+      physical: pct(physical),
+      social: pct(social),
+      cognitive: pct(cognitive),
+      sensory: pct(sensory),
+    };
+    const top = [...LOAD_AREAS].sort((a, b) => values[b.key] - values[a.key])[0];
+    const tag = total <= 0 ? 'Light day' : `${top.label}-heavy`;
+    return { physical, social, cognitive, sensory, total, values, pcts, tag };
   });
 </script>
 
@@ -668,39 +784,72 @@
   {@const typeId = slotMap[slotIdx] ?? null}
   {@const actType = typeId != null ? getType(typeId) : undefined}
   {@const cat = actType ? getCategory(actType.category_id) : undefined}
-  {@const color = cat ? loadGroupColor(cat.load_group) : null}
+  {@const secType = secondaryMap[slotIdx] != null ? getType(secondaryMap[slotIdx]) : undefined}
+  {@const color = typeId != null ? slotAreaColor(slotIdx) : null}
   {@const effectiveExertion = slotEffectiveExertion(slotIdx)}
   {@const tier = energyTier(actType, cat, effectiveExertion)}
   {@const defaultExertion = effectiveTypeExertion(actType)}
+  {@const showSecond = typeId != null && (secondaryMap[slotIdx] != null || secondPick === slotIdx)}
   <div class="slot-row {tier}" class:filled={typeId != null} class:hour-mark={slotIdx % 2 === 0}>
     <span class="slot-time" class:half={slotIdx % 2 === 1}>{slotLabel(slotIdx)}</span>
-    <span class="slot-dot" style:background={color ?? 'transparent'} class:on={color != null}></span>
-    <div class="slot-select-wrap">
-      <select
-        class="slot-select"
-        class:empty={typeId == null}
-        value={typeId != null ? String(typeId) : ''}
-        onchange={(e) => handleSlotChange(slotIdx, e)}
-        aria-label="Activity at {slotLabel(slotIdx)}"
-      >
-        <option value="">—</option>
-        <option value={FATIGUE_OPTION}>+ Fatigue Rating</option>
-        {#each typesByCategory as group (group.cat.id)}
-          {#if group.types.length}
-            <optgroup label={group.cat.name}>
-              {#each group.types as t (t.id)}
-                <option value={String(t.id)}>{t.name}</option>
-              {/each}
+    <span class="slot-dot" style:background={color ?? 'transparent'} class:on={color != null && color !== 'transparent'}></span>
+    <div class="slot-picks">
+      <div class="slot-select-wrap">
+        <select
+          class="slot-select"
+          class:empty={typeId == null}
+          value={typeId != null ? String(typeId) : ''}
+          onchange={(e) => handleSlotChange(slotIdx, e)}
+          aria-label="Activity at {slotLabel(slotIdx)}"
+        >
+          <option value="">—</option>
+          <option value={FATIGUE_OPTION}>+ Fatigue Rating</option>
+          {#each typesByCategory as group (group.cat.id)}
+            {#if group.types.length}
+              <optgroup label={group.cat.name}>
+                {#each group.types as t (t.id)}
+                  <option value={String(t.id)}>{t.name}</option>
+                {/each}
+              </optgroup>
+            {/if}
+          {/each}
+          {#if actType?.archived}
+            <optgroup label="Archived">
+              <option value={String(actType.id)}>{actType.name} (archived)</option>
             </optgroup>
           {/if}
-        {/each}
-        {#if actType?.archived}
-          <optgroup label="Archived">
-            <option value={String(actType.id)}>{actType.name} (archived)</option>
-          </optgroup>
-        {/if}
-      </select>
-      <span class="slot-chevron">▾</span>
+        </select>
+        <span class="slot-chevron">▾</span>
+      </div>
+      {#if showSecond}
+        <div class="slot-select-wrap second">
+          <select
+            id="slot-second-{slotIdx}"
+            class="slot-select slot-second"
+            value={secondaryMap[slotIdx] != null ? String(secondaryMap[slotIdx]) : ''}
+            onchange={(e) => setSlotSecondary(slotIdx, e.currentTarget.value)}
+            aria-label="Second activity at {slotLabel(slotIdx)}"
+            title="Optional second activity in the same 30 minutes — each area takes the higher score of the two"
+          >
+            <option value="">+ second activity…</option>
+            {#each typesByCategory as group (group.cat.id)}
+              {#if group.types.length}
+                <optgroup label={group.cat.name}>
+                  {#each group.types.filter((t) => t.id !== typeId) as t (t.id)}
+                    <option value={String(t.id)}>{t.name}</option>
+                  {/each}
+                </optgroup>
+              {/if}
+            {/each}
+            {#if secType?.archived}
+              <optgroup label="Archived">
+                <option value={String(secType.id)}>{secType.name} (archived)</option>
+              </optgroup>
+            {/if}
+          </select>
+          <span class="slot-chevron">▾</span>
+        </div>
+      {/if}
     </div>
     {#if typeId != null && !isNoExertionType(actType)}
       <select
@@ -716,10 +865,30 @@
     {/if}
     <div class="slot-actions">
       {#if typeId != null}
+        <button
+          class="slot-btn mix-btn"
+          class:active={scoreMap[slotIdx] != null}
+          class:open={mixOpen === slotIdx}
+          onclick={() => (mixOpen = mixOpen === slotIdx ? null : slotIdx)}
+          aria-label="Adjust load mix for {actType?.name ?? 'activity'} at {slotLabel(slotIdx)}"
+          title={scoreMap[slotIdx] != null ? 'Load mix: custom scores for this slot' : 'Load mix: adjust the four area scores for this slot'}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+        </button>
+        {#if secondaryMap[slotIdx] == null && secondPick !== slotIdx}
+          <button
+            class="slot-btn"
+            onclick={() => openSecondPicker(slotIdx)}
+            aria-label="Add a second activity at {slotLabel(slotIdx)}"
+            title="Add a second activity in this slot (load takes the higher score per area)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        {/if}
         {#if nextSlotIdx !== null}
           <button
             class="slot-btn"
-            onclick={() => setSlot(nextSlotIdx, typeId, slotExertion(slotIdx), slotEffectiveExertion(slotIdx) ?? undefined)}
+            onclick={() => commitSlot(nextSlotIdx, typeId, slotExertion(slotIdx), secondaryMap[slotIdx] ?? null, scoreMap[slotIdx] ?? null)}
             aria-label="Copy to {slotLabel(nextSlotIdx)}"
             title="Copy to {slotLabel(nextSlotIdx)}"
           >
@@ -728,7 +897,7 @@
         {/if}
         <button
           class="slot-btn clear"
-          onclick={() => setSlot(slotIdx, null)}
+          onclick={() => commitSlot(slotIdx, null)}
           aria-label="Clear {slotLabel(slotIdx)}"
           title="Clear slot"
         >
@@ -737,6 +906,31 @@
       {/if}
     </div>
   </div>
+  {#if mixOpen === slotIdx && typeId != null}
+    {@const mix = slotScores(slotIdx)}
+    {@const overridden = scoreMap[slotIdx] != null}
+    <div class="mix-row">
+      <span class="mix-badge">Load mix</span>
+      <div class="mix-fields">
+        {#each LOAD_AREAS as area (area.key)}
+          <label class="mix-field" title={`${area.label} score for this slot (0 = none, 3 = normal, 5 = very high)`}>
+            <span class="mix-area">{area.short}</span>
+            <select
+              class="mix-select"
+              value={String(mix[area.key])}
+              onchange={(e) => setMixScore(slotIdx, area.key, e.currentTarget.value)}
+              aria-label={`${area.label} score for this slot`}
+            >
+              {#each [0, 1, 2, 3, 4, 5] as n (n)}<option value={String(n)}>{n}</option>{/each}
+            </select>
+          </label>
+        {/each}
+      </div>
+      {#if overridden}<span class="mix-pill">custom</span>{/if}
+      <button class="mix-reset" onclick={() => resetMix(slotIdx)} disabled={!overridden} title="Back to the category scores">Reset</button>
+      <span class="mix-source">{actType?.name ?? ''}{#if secType} + {secType.name}{/if}</span>
+    </div>
+  {/if}
   {#if fatigueMap[slotIdx] !== undefined}
     <div class="fatigue-row">
       <span class="fatigue-badge">Fatigue</span>
@@ -901,56 +1095,48 @@
         <div class="card-subtitle">From the activities logged</div>
       </div>
       <div class="load-bars">
-        <div class="load-item">
-          <div class="load-header">
-            <span class="load-name"><span class="load-swatch" style="background:var(--accent);"></span>Physical</span>
-            <span class="load-val">{loadBuckets.phys.toFixed(1)}</span>
+        {#each LOAD_AREAS as area (area.key)}
+          <div class="load-item">
+            <div class="load-header">
+              <span class="load-name"><span class="load-swatch" style="background:{area.color};"></span>{area.label}</span>
+              <span class="load-val">{loadBuckets.values[area.key].toFixed(1)}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:{loadBuckets.pcts[area.key]};background:{area.color};"></div></div>
           </div>
-          <div class="bar-track"><div class="bar-fill" style="width:{loadBuckets.physPct};background:var(--accent);"></div></div>
-        </div>
-        <div class="load-item">
-          <div class="load-header">
-            <span class="load-name"><span class="load-swatch" style="background:var(--peri);"></span>Cognitive</span>
-            <span class="load-val">{loadBuckets.cog.toFixed(1)}</span>
-          </div>
-          <div class="bar-track"><div class="bar-fill" style="width:{loadBuckets.cogPct};background:var(--peri);"></div></div>
-        </div>
-        <div class="load-item">
-          <div class="load-header">
-            <span class="load-name"><span class="load-swatch" style="background:var(--amber);"></span>Sensory / social</span>
-            <span class="load-val">{loadBuckets.sens.toFixed(1)}</span>
-          </div>
-          <div class="bar-track"><div class="bar-fill" style="width:{loadBuckets.sensPct};background:var(--amber);"></div></div>
-        </div>
+        {/each}
       </div>
       <div class="total-box">
         <div>
           <div class="total-label">Total load</div>
           <div class="total-val">{loadBuckets.total.toFixed(1)}</div>
         </div>
-        <span class="total-tag">{loadBuckets.cog > loadBuckets.phys ? 'Cognitive-heavy' : loadBuckets.phys > 0 ? 'Physically active' : 'Light day'}</span>
+        <span class="total-tag">{loadBuckets.tag}</span>
       </div>
       {#if entries.length > 0}
         <div class="day-totals">
-          {#each dayTotals as e (`${e.activity_type_id}:${e.exertion}`)}
+          {#each dayTotals as e (`${e.activity_type_id}:${e.exertion}:${e.secondary_type_id ?? 0}:${e.physical_score ?? ''}:${e.social_score ?? ''}:${e.cognitive_score ?? ''}:${e.sensory_score ?? ''}`)}
             {@const t = getType(e.activity_type_id)}
-            {@const c = getCategory(t?.category_id)}
+            {@const sec = e.secondary_type_id != null ? getType(e.secondary_type_id) : undefined}
             {@const noLoad = e.exertion === 0 || isNoExertionType(t)}
+            {@const hasMix = e.physical_score != null || e.social_score != null || e.cognitive_score != null || e.sensory_score != null}
+            {@const dom = dominantArea(entryMix(e))}
             <span class="day-total-chip" title={noLoad ? 'Sleep adds no exertion load' : `Exertion ${e.exertion} of 5`}>
-              <span class="chip-dot" style:background={loadGroupColor(c?.load_group)}></span>
+              <span class="chip-dot" style:background={areaColor(dom)}></span>
               {#if noLoad}
-                {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h</strong>
+                {t?.name ?? 'Unknown'}{#if sec} + {sec.name}{/if} <strong>{fmtHours(e.duration_hours)} h</strong>
               {:else}
-                {t?.name ?? 'Unknown'} <strong>{fmtHours(e.duration_hours)} h · {e.exertion}/5</strong>
+                {t?.name ?? 'Unknown'}{#if sec} + {sec.name}{/if} <strong>{fmtHours(e.duration_hours)} h · {e.exertion}/5</strong>{#if hasMix} <span class="mix-tag">mix</span>{/if}
               {/if}
             </span>
           {/each}
         </div>
       {/if}
       <div class="load-note">
-        Load = hours &times; the category's energy weight &times; exertion factor
-        (1:&nbsp;0.5, 2:&nbsp;0.7, 3:&nbsp;1.0, 4:&nbsp;1.5, 5:&nbsp;2.0; Sleep adds 0). Override an individual 30-minute slot beside the activity;
-        auto uses the activity default. The same figures drive the <a href="/pacing">Pacing</a> charts.
+        Each area's load = hours &times; the category's area score &times; the exertion factor. Both use the
+        same curve (0:&nbsp;none, 1:&nbsp;0.5, 2:&nbsp;0.7, 3:&nbsp;1.0, 4:&nbsp;1.5, 5:&nbsp;2.0; Sleep adds 0), so a score of 3 is
+        normal weight. A slot can add a second activity (each area takes the higher score of the two) and
+        adjust any of its four scores for that slot only. The same figures drive the
+        <a href="/pacing">Pacing</a> charts.
       </div>
     </div>
 
@@ -1116,20 +1302,22 @@
       <div class="manage-section">
         <div class="section-heading">Categories</div>
         <div class="section-note">
-          The energy weight scales every hour logged in the category; the load group decides
-          which of the three bars it feeds. Both apply to your whole history &mdash; past days are
-          recomputed from these settings, never rewritten.
+          Each category has a 0–5 score for Physical, Social, Cognitive and Sensory load (0 = that
+          area draws nothing, 3 = normal weight, 5 = very high). Load in an area = hours &times; area
+          score &times; exertion factor. These defaults apply to your whole history &mdash; past days are
+          recomputed from them, never rewritten; a slot can add a second activity (each area takes
+          the higher score of the two) or override its four scores for that slot only.
         </div>
         <div class="grid-head cat-grid">
-          <span>Name</span><span>Energy weight</span><span>Load group</span><span></span>
+          <span>Name</span><span>Phys</span><span>Soc</span><span>Cog</span><span>Sens</span><span></span>
         </div>
         {#each categories as cat (cat.id)}
           <div class="grid-row cat-grid">
             <input class="cell-input" bind:value={cat.name} onchange={() => saveCategory(cat)} aria-label="Category name" />
-            <input class="cell-input num" type="number" step="0.1" min="0" bind:value={cat.energy_weight} onchange={() => saveCategory(cat)} aria-label="Energy weight" />
-            <select class="cell-input" bind:value={cat.load_group} onchange={() => saveCategory(cat)} aria-label="Load group">
-              {#each LOAD_GROUPS as g}<option value={g.value}>{g.label}</option>{/each}
-            </select>
+            <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={cat.physical_score} onchange={() => saveCategory(cat)} aria-label="Physical score (0–5)" title="Physical load score 0–5" />
+            <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={cat.social_score} onchange={() => saveCategory(cat)} aria-label="Social score (0–5)" title="Social load score 0–5" />
+            <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={cat.cognitive_score} onchange={() => saveCategory(cat)} aria-label="Cognitive score (0–5)" title="Cognitive load score 0–5" />
+            <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={cat.sensory_score} onchange={() => saveCategory(cat)} aria-label="Sensory score (0–5)" title="Sensory load score 0–5" />
             <button class="del-btn" onclick={() => removeCategory(cat.id)} aria-label="Delete category" title="Delete category">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
             </button>
@@ -1137,10 +1325,10 @@
         {/each}
         <div class="grid-row cat-grid add">
           <input class="cell-input" placeholder="New category&hellip;" bind:value={newCatName} />
-          <input class="cell-input num" type="number" step="0.1" min="0" bind:value={newCatWeight} aria-label="Energy weight" />
-          <select class="cell-input" bind:value={newCatGroup} aria-label="Load group">
-            {#each LOAD_GROUPS as g}<option value={g.value}>{g.label}</option>{/each}
-          </select>
+          <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={newCatPhys} aria-label="Physical score (0–5)" />
+          <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={newCatSoc} aria-label="Social score (0–5)" />
+          <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={newCatCog} aria-label="Cognitive score (0–5)" />
+          <input class="cell-input num" type="number" step="1" min="0" max="5" bind:value={newCatSen} aria-label="Sensory score (0–5)" />
           <button class="add-mini" onclick={addCategory} disabled={!newCatName.trim()}>Add</button>
         </div>
       </div>
@@ -1278,17 +1466,41 @@
   .slot-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; opacity:0; transition:opacity .12s; }
   .slot-dot.on { opacity:1; }
   .slot-select-wrap { position:relative; flex:1; min-width:0; }
+  .slot-picks { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
   .slot-select { width:100%; background:transparent; border:1px solid transparent; border-radius:9px; padding:6px 28px 6px 10px; font-size:13px; font-weight:600; color:var(--tp); cursor:pointer; appearance:none; transition:background .12s, border-color .12s; }
   .slot-select.empty { font-weight:400; color:var(--tm); }
+  .slot-select.slot-second { font-size:11.5px; font-weight:600; color:var(--ts); padding:3px 26px 3px 8px; background:var(--inset); border:1px solid var(--border); border-radius:7px; }
+  .slot-select-wrap.second .slot-chevron { right:8px; font-size:9px; }
   .slot-select:hover, .slot-select:focus { background:rgba(255,255,255,.55); border-color:var(--border); outline:none; }
+  .slot-select.slot-second:hover, .slot-select.slot-second:focus { background:var(--inset); }
   :global(.dark) .slot-select:hover, :global(.dark) .slot-select:focus { background:rgba(255,255,255,.06); }
   .slot-chevron { position:absolute; right:10px; top:50%; transform:translateY(-50%); color:var(--tm); pointer-events:none; font-size:10px; }
-  .slot-exertion { width:128px; flex:0 0 auto; background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--tp); font-size:12px; padding:6px 8px; cursor:pointer; }
+  .slot-exertion { width:112px; flex:0 0 auto; background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--tp); font-size:12px; padding:6px 8px; cursor:pointer; }
   .slot-exertion:focus { outline:2px solid color-mix(in srgb, var(--accent) 35%, transparent); border-color:var(--accent); }
-  .slot-actions { width:56px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:2px; }
+  .slot-row { gap:8px; }
+  .slot-actions { width:112px; flex-shrink:0; display:flex; align-items:center; justify-content:flex-end; gap:1px; }
   .slot-btn { width:26px; height:26px; border-radius:7px; border:none; background:transparent; color:var(--tm); display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
   .slot-btn:hover { background:var(--card); color:var(--accent-fg); }
   .slot-btn.clear:hover { color:var(--red-fg); }
+  .slot-btn.mix-btn.active { color:var(--accent-fg); }
+  .slot-btn.mix-btn { position:relative; }
+  .slot-btn.mix-btn.active::before { content:''; position:absolute; top:3px; right:3px; width:5px; height:5px; border-radius:50%; background:var(--accent); }
+  .slot-btn.mix-btn.open { background:var(--accent-soft); color:var(--accent-fg); }
+
+  /* Load-mix override row (per slot) */
+  .mix-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:6px 16px 6px 17px; border-top:1px dashed var(--border); border-left:3px solid var(--accent); background:var(--accent-soft); }
+  .mix-badge { flex-shrink:0; font-size:11px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--accent-fg); }
+  .mix-fields { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .mix-field { display:inline-flex; align-items:center; gap:4px; font-size:11px; font-weight:700; color:var(--ts); }
+  .mix-area { color:var(--tm); }
+  .mix-select { width:44px; background:var(--card); border:1px solid var(--border); border-radius:7px; padding:3px 4px; font-size:12px; font-weight:700; color:var(--tp); cursor:pointer; }
+  .mix-select:focus { outline:none; border-color:var(--accent); }
+  .mix-pill { font-size:10px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--accent-fg); background:var(--card); border:1px solid var(--accent); border-radius:999px; padding:2px 7px; }
+  .mix-reset { background:var(--card); border:1px solid var(--border); border-radius:999px; padding:4px 10px; font-size:11px; font-weight:700; color:var(--ts); cursor:pointer; font-family:inherit; }
+  .mix-reset:hover:not(:disabled) { color:var(--tp); }
+  .mix-reset:disabled { opacity:.4; cursor:not-allowed; }
+  .mix-source { font-size:11px; color:var(--tm); margin-left:auto; }
+  .mix-tag { font-size:9.5px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; color:var(--accent-fg); background:var(--accent-soft); border-radius:5px; padding:1px 5px; }
 
   /* Inserted Fatigue Rating row */
   .fatigue-row { display:flex; align-items:center; gap:10px; padding:5px 16px 5px 17px; border-top:1px dashed var(--border); border-left:3px solid var(--peri); background:var(--peri-soft); }
@@ -1356,7 +1568,7 @@
   .section-heading { font-family:'Source Serif 4',serif; font-size:15px; font-weight:600; color:var(--tp); }
   .section-note { font-size:12px; color:var(--tm); line-height:1.55; margin:3px 0 12px; max-width:78ch; }
 
-  .cat-grid { grid-template-columns:1fr 130px 165px 34px; }
+  .cat-grid { grid-template-columns:1fr 58px 58px 58px 58px 34px; }
   .type-grid { grid-template-columns:1fr 180px 150px 56px 72px 34px; }
   .grid-head, .grid-row { display:grid; gap:10px; align-items:center; }
   .grid-head { padding:0 0 6px; }

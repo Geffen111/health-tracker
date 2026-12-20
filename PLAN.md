@@ -73,6 +73,7 @@ Pacing view → activity & fatigue history → Dashboard
 | 15 | Dashboard **Timeline** (was Compare signals): 30D–All ranges, 7-day average toggle, calories instead of steps, event strip of medication changes / exposures / health notes with hover detail and per-type toggles; **Health notes** on Activity (appointment / test / other); medical entries from the Obsidian Health-Records Timeline seeded once | ✅ Done 2026-10-02 — migration `20240629`. 2026-10-03: one strip row per marker type; "Hide from timeline" on exposures, health notes and medication history (migration `20240630`). Markers show headings only and click through to their page/day; date picker on every day-arrow page |
 | 15 | Food & drink chart on Pacing; meal-photo recognition on the Food page (OpenRouter vision model, suggestions only — nothing logged until picked); native controls follow the dark theme (`color-scheme`) | ✅ Done 2026-09-28 |
 | 17 | Sleep chart: 7-day average of the plotted metric, legend toggles remembered; Food: time row before logging a recent meal, editable time on any logged entry, date picker on the right; Medication **supply & scripts** (opt-in "x days left" badge, "Script filled" adds boxes x box size, repeats left + new-script flag, fill list with undo); Pacing **Signal check** generalised to any measure vs any other (same/next day, meds and food flags as on/off days) | ✅ Done 2026-10-19 — migration `20240702`; script expiry + Dashboard supply banner (`20240703`). 2026-10-26: supply per tablet strength/script, counted down by logged doses (`20240704`), medication rows on two lines |
+| 18 | Activity load rework — four area scores (physical/social/cognitive/sensory), optional secondary activity per slot, per-slot load-mix override | ✅ Done 2026-12-20 — migration `20240712_activity_load_scores.sql`, see section below |
 | 16 | Weekly summary (`/weekly`) — Rust computes the week's figures against an 8-week baseline, the model writes them up; generated on the first launch after a week ends, Dashboard banner + sidebar dot, older weeks collapsed | ✅ Done 2026-10-01 — migration `20240628`, `commands/weekly.rs` |
 
 **AI integration (Phase 10):** OpenRouter (`deepseek/deepseek-v4-flash`), mirroring Family
@@ -196,9 +197,10 @@ the data-collection change that could carry signal — not another model on the 
 ### What replaced it
 
 `commands/pacing.rs` — `get_daily_loads` and `get_activity_history`, both purely descriptive
-and computed on demand (nothing is stored). Load is
-`duration x activity_categories.energy_weight x energy-cost factor` (Low 0.7 / Medium 1.0 /
-High 2.0), kept in step with `src/lib/load.ts` so a day reads the same everywhere.
+and computed on demand (nothing is stored). Load is `duration x area-score factor x exertion
+factor` summed over physical, social, cognitive and sensory (since the 2026-12-20 rework below;
+originally a single category weight), kept in step with `src/lib/load.ts` so a day reads the
+same everywhere.
 
 The `/pem-model` route became `/pacing`:
 - Headline tiles — 7-day fatigue with week-on-week delta, 7-day activity hours, days since a
@@ -260,6 +262,37 @@ Guards, so the manage panel can't corrupt the log:
 - Editing a type's energy cost changes the DEFAULT for future entries only — `activity_log`
   rows keep the cost stored on them, so history doesn't shift underfoot. Editing a category's
   `energy_weight` or `load_group` *does* apply to history, since load is computed on demand.
+
+## Activity load: four area scores (2026-12-20)
+
+The single category `energy_weight` + `load_group` (one bucket per category) was retired in
+migration `20240712_activity_load_scores.sql`. It double-counted with the type-level default
+exertion (weights were all 1.0 in practice) and couldn't express an activity that draws on more
+than one kind of energy.
+
+- **Categories store four 0–5 scores** — `physical_score`, `social_score`, `cognitive_score`,
+  `sensory_score` (0 = doesn't draw on that area, 3 = normal weight, 5 = very high), editable in
+  the Manage panel. Standard categories have tuned defaults; the migration backfilled custom ones
+  from the old weight/group. `energy_weight` and `load_group` columns are dropped.
+- **Load per area** = `duration_hours x area-score factor x exertion factor`, both using the same
+  curve (`0=0.0`, `1=0.5`, `2=0.7`, `3=1.0`, `4=1.5`, `5=2.0`). Total load is the sum of the four
+  areas, so a category that draws on several areas counts in each. The three load bars became
+  four (Physical / Social / Cognitive / Sensory), and the `pacing.rs` daily-load fields are
+  `physical_load`, `social_load`, `cognitive_load`, `sensory_load`, `total_load`.
+- **Secondary activity per slot** (`activity_slots.secondary_type_id`, carried into
+  `activity_log`): an optional second activity in the same half hour. Hours belong to the primary
+  (charts don't double-count time); each area takes `max(primary category score, secondary
+  category score)`. Slot UI: the `+` button beside the copy/clear actions opens a compact select
+  under the primary.
+- **Per-slot load-mix override** (`activity_slots.*_score`, carried into `activity_log`): the
+  sliders button opens four 0–5 selectors prefilled with the effective scores; any changed value
+  is stored as an override for that slot only, with a `custom` marker and Reset. NULL overrides
+  follow the category/secondary scores, so retuning a category still recomputes all
+  non-overridden history; overrides and the secondary copy with the slot's copy button.
+- `activity_log` rows are still the roll-up (0.5 h per slot) and now group by secondary activity
+  and overrides too. The load expressions require `SECONDARY_JOINS` (`at2`/`ac2` LEFT JOINs) in
+  every query; `weekly.rs`, `pacing.rs`, `activity_xlsx.rs` and the sleep test all include them.
+- `delete_activity_type` / usage counts now include rows where the type is the secondary activity.
 
 ## Sharing with other people (2026-10-09)
 

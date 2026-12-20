@@ -198,10 +198,12 @@ fn default_exertion() -> i64 { 3 }
 pub struct ActivityCategory {
     pub id: i64,
     pub name: String,
-    pub energy_weight: Option<f64>,
-    /// Which load bucket this category feeds: "physical", "cognitive" or "sensory".
-    /// Explicit since migration 20240623 — previously inferred from the name.
-    pub load_group: String,
+    /// Per-domain intensity 0-5 (0 = doesn't draw on that domain). Load in a domain =
+    /// hours x domain score factor x exertion factor. Edited on the Activity page.
+    pub physical_score: i64,
+    pub social_score: i64,
+    pub cognitive_score: i64,
+    pub sensory_score: i64,
     #[serde(default)]
     pub sort_order: i64,
 }
@@ -230,6 +232,18 @@ pub struct ActivityEntry {
     #[serde(default = "default_exertion")]
     pub exertion: i64,
     pub notes: Option<String>,
+    /// Optional second activity logged in the same slot; load takes the higher score per domain.
+    #[serde(default)]
+    pub secondary_type_id: Option<i64>,
+    /// Explicit per-occurrence load scores (0-5) overriding the category/secondary values.
+    #[serde(default)]
+    pub physical_score: Option<i64>,
+    #[serde(default)]
+    pub social_score: Option<i64>,
+    #[serde(default)]
+    pub cognitive_score: Option<i64>,
+    #[serde(default)]
+    pub sensory_score: Option<i64>,
 }
 
 /// One 30-minute slot on the Activity schedule (slot_index 0..47 = 00:00..23:30).
@@ -241,6 +255,13 @@ pub struct ActivitySlot {
     /// Optional per-slot override. NULL means use the activity type's default.
     pub exertion: Option<i64>,
     pub applied_exertion: Option<i64>,
+    /// Optional second activity in the same slot (load = higher score per domain).
+    pub secondary_type_id: Option<i64>,
+    /// Explicit per-slot load scores (0-5); NULL follows the category/secondary scores.
+    pub physical_score: Option<i64>,
+    pub social_score: Option<i64>,
+    pub cognitive_score: Option<i64>,
+    pub sensory_score: Option<i64>,
 }
 
 /// An intraday fatigue rating (0.0–10.0) anchored to a 30-minute slot on the Activity page.
