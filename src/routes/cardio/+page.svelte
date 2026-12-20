@@ -522,6 +522,12 @@
     <div class="cal-bar-track">
       <div class="cal-bar-fill" style="width:{calPct}%;background:{overdue ? 'var(--amber)' : 'var(--accent)'};"></div>
     </div>
+    <div class="cal-hint">
+      When you recalibrate: take a watch BP reading first, then the cuff reading you enter into the
+      watch app (average them if it asks for several). Record the cuff value under <strong>Cuff</strong> and
+      that <em>pre-calibration</em> watch reading under <strong>Watch</strong> — leave Watch blank if you
+      didn't take one.
+    </div>
   </div>
   <div class="cal-right">
     <div class="cal-entry">
@@ -643,6 +649,8 @@
   .cal-bar-fill { height:100%; border-radius:999px; }
   .cal-right { display:flex; flex-direction:column; align-items:flex-end; gap:10px; }
   .cal-due { color:var(--tm); }
+  .cal-hint { font-size:11.5px; color:var(--tm); line-height:1.5; margin-top:9px; max-width:62ch; }
+  .cal-hint strong { color:var(--ts); font-weight:700; }
 
   .hist-card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:20px 22px; box-shadow:var(--shadow); margin-bottom:16px; display:flex; flex-direction:column; gap:16px; }
   .hist-header { display:flex; justify-content:space-between; align-items:flex-start; gap:14px; flex-wrap:wrap; }
