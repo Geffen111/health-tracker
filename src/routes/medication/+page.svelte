@@ -14,12 +14,17 @@
     defaultTabletSplit, tabletsTotalAmount, serializeTabletCounts,
     formatTabletBreakdown, fractionalSingleHint, type Supply,
   } from '$lib/medSupply';
+  import {
+    repeatLabel, addRepeat, repeatBase, dueBadgeText,
+    type MedicationDue,
+  } from '$lib/medSchedule';
 
   let medications = $state<any[]>([]);
   let schedule = $state<any[]>([]);            // all schedule items, flat
   let history = $state<any[]>([]);
   let todayDoses = $state<any[]>([]);
   let allDoses = $state<any[]>([]);   // every logged dose, for the history tree
+  let medDue = $state<MedicationDue[]>([]);    // next due dates for non-daily repeats
   let loading = $state(true);
 
 
@@ -80,9 +85,9 @@
 
   // Add / edit medication forms.
   let showAddMed = $state(false);
-  let nm = $state({ name: '', dose: '', unit: 'mg', time: '', type: 'regular' });
+  let nm = $state({ name: '', dose: '', unit: 'mg', time: '', type: 'regular', repeatEvery: '', repeatUnit: 'week', repeatAnchor: today });
   let editId = $state<number | null>(null);
-  let edit = $state({ name: '', dose: '', unit: 'mg', time: '', type: 'regular' });
+  let edit = $state({ name: '', dose: '', unit: 'mg', time: '', type: 'regular', repeatEvery: '', repeatUnit: 'week', repeatAnchor: '' });
 
   // Inline history edit.
   let histEditId = $state<number | null>(null);
@@ -177,7 +182,7 @@
 
   async function loadAll() {
     try {
-      const [meds, sched, hist, doses, all, morningTime, eveningTime] = await Promise.all([
+      const [meds, sched, hist, doses, all, morningTime, eveningTime, due] = await Promise.all([
         invoke<any[]>('list_medications'),
         invoke<any[]>('get_medication_schedule', { medicationId: null }),
         invoke<any[]>('get_medication_history', { medicationId: null }),
@@ -185,12 +190,14 @@
         invoke<any[]>('get_all_doses'),
         invoke<string | null>('get_db_setting', { key: 'morning_bulk_time' }),
         invoke<string | null>('get_db_setting', { key: 'evening_bulk_time' }),
+        invoke<MedicationDue[]>('list_medication_due'),
       ]);
       medications = meds;
       schedule = sched;
       history = hist;
       todayDoses = doses;
       allDoses = all;
+      medDue = due;
       dbMorningTime = morningTime || '07:00';
       dbEveningTime = eveningTime || '20:00';
     } catch (e) {
@@ -202,6 +209,43 @@
   function isOccasional(m: any): boolean {
     return m.med_type === 'occasional' || m.category === 'PRN';
   }
+  // The due schedule for a med (upcoming included), if it has a repeat configured.
+  function dueFor(medId: number): MedicationDue | undefined {
+    return medDue.find((d) => d.medication_id === medId);
+  }
+  async function loadDue() {
+    try { medDue = await invoke<MedicationDue[]>('list_medication_due'); } catch (e) { console.error('Error loading due meds:', e); }
+  }
+  // Latest real dose date for a med (0-amount rows are skipped doses, not taken).
+  function lastDoseFor(medId: number): string | null {
+    let last: string | null = null;
+    for (const d of allDoses) {
+      if (d.medication_id !== medId) continue;
+      if (!(d.dose_amount == null || d.dose_amount > 0)) continue;
+      if (!last || d.log_date > last) last = d.log_date;
+    }
+    return last;
+  }
+  // Live "Next due …" under the repeat inputs (same arithmetic as Rust `add_repeat`).
+  let addPreview = $derived.by(() => {
+    if (nm.type !== 'regular' || !nm.repeatEvery.trim()) return '';
+    const n = parseInt(nm.repeatEvery.trim(), 10);
+    if (!(n > 0)) return 'Enter a whole number of days/weeks/months';
+    const base = repeatBase(nm.repeatAnchor, null);
+    if (!base) return 'Set a last dose / start date';
+    const next = addRepeat(base, n, nm.repeatUnit);
+    return next ? `Next due ${formatDateLong(next)}` : '';
+  });
+  let editPreview = $derived.by(() => {
+    if (editId == null) return '';
+    if (!edit.repeatEvery.trim()) return 'No reminder — daily meds use the quick-add buttons';
+    const n = parseInt(edit.repeatEvery.trim(), 10);
+    if (!(n > 0)) return 'Enter a whole number of days/weeks/months';
+    const base = repeatBase(edit.repeatAnchor, lastDoseFor(editId));
+    if (!base) return 'Set a last dose / start date';
+    const next = addRepeat(base, n, edit.repeatUnit);
+    return next ? `Next due ${formatDateLong(next)}` : '';
+  });
   // Ceased meds drop off the regular/occasional lists into their own section.
   let regularMeds = $derived(medications.filter((m) => !isOccasional(m) && m.active));
   let occasionalMeds = $derived(medications.filter((m) => isOccasional(m) && m.active));
@@ -258,6 +302,7 @@
       invoke<any[]>('get_all_doses'),
     ]);
     loadSupplies();
+    loadDue();
     showToast('Dose logged');
   }
 
@@ -268,10 +313,21 @@
       invoke<any[]>('get_all_doses'),
     ]);
     loadSupplies();
+    loadDue();
   }
 
   async function addMedication() {
     if (!nm.name.trim()) return;
+    let repeatEvery: number | null = null;
+    let repeatUnit: string | null = null;
+    let repeatAnchor: string | null = null;
+    if (nm.type === 'regular' && nm.repeatEvery.trim()) {
+      const n = parseInt(nm.repeatEvery.trim(), 10);
+      if (!(n > 0)) { showToast('Repeat must be a whole number of days/weeks/months', 'error'); return; }
+      repeatEvery = n;
+      repeatUnit = nm.repeatUnit;
+      repeatAnchor = nm.repeatAnchor || null;
+    }
     await invoke('create_medication', {
       name: nm.name.trim(),
       shortCode: null,
@@ -280,8 +336,11 @@
       category: null,
       defaultTime: nm.time || null,
       medType: nm.type,
+      repeatEvery,
+      repeatUnit,
+      repeatAnchor,
     });
-    nm = { name: '', dose: '', unit: 'mg', time: '', type: 'regular' };
+    nm = { name: '', dose: '', unit: 'mg', time: '', type: 'regular', repeatEvery: '', repeatUnit: 'week', repeatAnchor: today };
     showAddMed = false;
     await loadAll();
     showToast('Medication added');
@@ -295,12 +354,21 @@
       unit: med.dose_unit || 'mg',
       time: med.default_time || '',
       type: isOccasional(med) ? 'occasional' : 'regular',
+      repeatEvery: med.repeat_every != null ? String(med.repeat_every) : '',
+      repeatUnit: med.repeat_unit || 'week',
+      repeatAnchor: med.repeat_anchor || '',
     };
   }
 
   async function saveEdit(medId: number) {
     const dose = edit.dose.trim();
-    await invoke('update_medication', {
+    const everyRaw = edit.repeatEvery.trim();
+    const every = everyRaw ? parseInt(everyRaw, 10) : null;
+    if (everyRaw && !(every && every > 0)) {
+      showToast('Repeat must be a whole number of days/weeks/months', 'error');
+      return;
+    }
+    const banner = await invoke<string | null>('update_medication', {
       id: medId,
       name: edit.name.trim() || null,
       defaultDose: dose ? parseFloat(dose) : null,
@@ -308,10 +376,15 @@
       doseUnit: edit.unit || null,
       defaultTime: edit.time || null,
       medType: edit.type,
+      // A blank repeat interval clears the schedule (and its unit/anchor).
+      repeatEvery: every,
+      repeatUnit: every ? edit.repeatUnit : null,
+      repeatAnchor: every ? (edit.repeatAnchor || null) : null,
+      clearRepeat: !every,
     });
     editId = null;
     await loadAll();
-    showToast('Medication updated');
+    showToast(banner ?? 'Medication updated');
   }
 
   // ── Schedule slot management ──
@@ -356,6 +429,7 @@
     const parts: string[] = [];
     if (med.default_dose != null) parts.push(`usual ${med.default_dose}${med.dose_unit || 'mg'}`);
     if (med.default_time) parts.push(med.default_time);
+    if (med.repeat_every != null && med.repeat_unit) parts.push(repeatLabel(med.repeat_every, med.repeat_unit));
     return parts.join(' · ');
   }
 
@@ -503,6 +577,7 @@
       invoke<any[]>('get_all_doses'),
     ]);
     loadSupplies();
+    loadDue();
     showToast(`${toLog.length} ${toLog.length === 1 ? 'dose' : 'doses'} logged`);
   }
 
@@ -570,6 +645,7 @@
     ceased: { label: 'Ceased', style: 'color:var(--red-fg);background:var(--red-soft);' },
     reactivated: { label: 'Restarted', style: 'color:var(--peri);background:var(--peri-soft);' },
     dose_changed: { label: 'Dose changed', style: 'color:var(--amber-fg);background:var(--amber-soft);' },
+    repeat_changed: { label: 'Repeat changed', style: 'color:var(--sky);background:var(--sky-soft);' },
   };
 </script>
 
@@ -626,8 +702,25 @@
           <button class="seg-btn" class:active={nm.type === 'occasional'} onclick={() => nm.type = 'occasional'}>Occasional</button>
         </div>
       </div>
+      {#if nm.type === 'regular'}
+        <div class="text-field repeat-field">
+          <label for="nm-repeat">Repeats (optional)</label>
+          <div class="repeat-line">
+            <span class="repeat-word">every</span>
+            <input id="nm-repeat" class="center-input repeat-every" inputmode="numeric" placeholder="—" bind:value={nm.repeatEvery} aria-label="Repeat every N" />
+            <select class="repeat-select" bind:value={nm.repeatUnit} aria-label="Repeat unit">
+              <option value="day">days</option>
+              <option value="week">weeks</option>
+              <option value="month">months</option>
+            </select>
+            <span class="repeat-word">from</span>
+            <input type="date" bind:value={nm.repeatAnchor} aria-label="Last dose or starting date" />
+          </div>
+          {#if addPreview}<span class="repeat-preview">{addPreview}</span>{/if}
+        </div>
+      {/if}
       <button class="save-med-btn" onclick={addMedication}>Save</button>
-      <button class="cancel-med-btn" onclick={() => { showAddMed = false; nm = { name: '', dose: '', unit: 'mg', time: '', type: 'regular' }; }}>Cancel</button>
+      <button class="cancel-med-btn" onclick={() => { showAddMed = false; nm = { name: '', dose: '', unit: 'mg', time: '', type: 'regular', repeatEvery: '', repeatUnit: 'week', repeatAnchor: today }; }}>Cancel</button>
     </div>
   </div>
 {/if}
@@ -746,6 +839,7 @@
           <div class="section-empty">No {section.label.toLowerCase()} medications.</div>
         {/if}
         {#each section.meds as med}
+          {@const due = dueFor(med.id)}
           {#if editId === med.id}
             <div class="med-edit">
               <input class="edit-name" bind:value={edit.name} placeholder="Name" />
@@ -756,14 +850,41 @@
                 <button class="seg-btn" class:active={edit.type === 'regular'} onclick={() => edit.type = 'regular'}>Reg</button>
                 <button class="seg-btn" class:active={edit.type === 'occasional'} onclick={() => edit.type = 'occasional'}>Occ</button>
               </div>
+              {#if edit.type === 'regular'}
+                <div class="repeat-edit-row">
+                  <span class="repeat-word">Repeat every</span>
+                  <input class="edit-sm" inputmode="numeric" placeholder="—" bind:value={edit.repeatEvery} aria-label="Repeat every N" />
+                  <select class="edit-sm repeat-select" bind:value={edit.repeatUnit} aria-label="Repeat unit">
+                    <option value="day">days</option>
+                    <option value="week">weeks</option>
+                    <option value="month">months</option>
+                  </select>
+                  <span class="repeat-word">from</span>
+                  <input class="edit-sm wide" type="date" bind:value={edit.repeatAnchor} aria-label="Last dose or starting date" />
+                  {#if editPreview}<span class="repeat-preview">{editPreview}</span>{/if}
+                </div>
+              {/if}
               <button class="dose-save" onclick={() => saveEdit(med.id)}>Save</button>
               <button class="dose-cancel" onclick={() => editId = null}>Cancel</button>
             </div>
           {:else}
-            <div class="med-row two-line" class:dimmed={!med.active} class:menu-open={openMenuId === med.id}>
+            <div
+              class="med-row two-line"
+              class:dimmed={!med.active}
+              class:menu-open={openMenuId === med.id}
+              class:due-today={med.active && due?.status === 'due'}
+              class:overdue={med.active && due?.status === 'overdue'}
+            >
               <div class="med-line">
                 <div class="med-info">
                   <span class="med-name" style={med.active ? `background:var(${medColor(med.id)}-soft);` : ''}>{med.name}</span>
+                  {#if med.active && due}
+                    {#if due.status === 'upcoming'}
+                      <span class="due-badge upcoming" title={`${repeatLabel(due.repeat_every, due.repeat_unit)} · last counted from ${formatDate(due.base_date)}`}>{dueBadgeText(due)}</span>
+                    {:else}
+                      <button class="due-badge {due.status}" onclick={() => openDose(med, null)} title={`Log this dose (${repeatLabel(due.repeat_every, due.repeat_unit)})`}>{dueBadgeText(due)}</button>
+                    {/if}
+                  {/if}
                   {#if medDetail(med)}<div class="med-detail">{medDetail(med)}</div>{/if}
                   {#if !med.active}<span class="ceased-badge">Ceased</span>{/if}
                 </div>
@@ -1038,6 +1159,13 @@
   .text-field label { font-size:12px; font-weight:700; color:var(--ts); }
   .text-field input { background:var(--inset); border:1px solid var(--border); border-radius:11px; padding:10px 12px; font-size:13.5px; color:var(--tp); }
   .center-input { text-align:center; width:96px; }
+  .repeat-field { flex-basis:100%; }
+  .repeat-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .repeat-line input { background:var(--inset); border:1px solid var(--border); border-radius:11px; padding:10px 12px; font-size:13.5px; color:var(--tp); }
+  .repeat-line .repeat-every { width:52px; }
+  .repeat-select { background:var(--inset); border:1px solid var(--border); border-radius:11px; padding:10px 8px; font-size:13.5px; color:var(--tp); font-family:inherit; }
+  .repeat-word { font-size:12px; font-weight:600; color:var(--ts); }
+  .repeat-preview { font-size:11.5px; color:var(--ts); font-weight:600; }
   .seg-field { display:flex; flex-direction:column; gap:6px; }
   .seg-control { display:flex; background:var(--inset); border:1px solid var(--border); border-radius:11px; padding:3px; gap:2px; }
   .seg-control.sm { padding:2px; }
@@ -1060,6 +1188,14 @@
   .med-row.menu-open { position: relative; z-index: 51; }
   .med-row.dimmed { opacity:.6; }
   .med-row.dimmed.menu-open { opacity: 1; }
+  .med-row.due-today { background: var(--amber-soft); }
+  .med-row.overdue { background: var(--red-soft); }
+  .due-badge { font-size:10.5px; font-weight:700; padding:3px 9px; border-radius:999px; border:none; white-space:nowrap; font-family:inherit; font-variant-numeric:tabular-nums; }
+  .due-badge.upcoming { background:var(--inset); color:var(--ts); }
+  .due-badge.due { background:var(--amber-soft); color:var(--amber-fg); }
+  .due-badge.overdue { background:var(--red-soft); color:var(--red-fg); }
+  button.due-badge { cursor:pointer; }
+  .med-row.due-today .due-badge.due, .med-row.overdue .due-badge.overdue { background:var(--card); }
   .med-info { flex:1; min-width:0; display:flex; flex-direction:row; align-items:baseline; gap:9px; flex-wrap:wrap; }
   .med-name { font-size:13.5px; font-weight:600; color:var(--tp); display:inline-block; padding:3px 9px; border-radius:7px; }
   .med-detail { font-size:11.5px; color:var(--tm); }
@@ -1091,8 +1227,10 @@
   .icon-btn:hover { background:var(--inset); }
 
   .med-edit { display:flex; align-items:center; gap:8px; padding:12px 18px; border-top:1px solid var(--border); background:var(--inset); flex-wrap:wrap; }
+  .repeat-edit-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; width:100%; padding-top:8px; border-top:1px dashed var(--border); }
   .edit-name { flex:1; min-width:120px; background:var(--card); border:1px solid var(--border); border-radius:9px; padding:8px; font-size:13px; color:var(--tp); }
   .edit-sm { width:70px; background:var(--card); border:1px solid var(--border); border-radius:9px; padding:8px; font-size:12.5px; color:var(--tp); text-align:center; }
+  .edit-sm.repeat-select { width:auto; min-width:88px; padding:8px 6px; font-family:inherit; }
 
   .dose-inline { display:flex;align-items:center;gap:9px;padding:12px 18px;background:var(--inset);border-top:1px solid var(--border);flex-wrap:wrap; }
   .dose-label { font-size:11.5px; color:var(--ts); font-weight:600; }

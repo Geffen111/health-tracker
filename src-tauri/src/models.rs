@@ -76,6 +76,17 @@ pub struct Medication {
     pub default_time: Option<String>,
     /// 'regular' (daily, scheduled) or 'occasional' (PRN / as-needed).
     pub med_type: Option<String>,
+    /// Optional repeat schedule for a non-daily med: every N days/weeks/months
+    /// (migration 20240713). NULL = no schedule reminder.
+    #[serde(default)]
+    pub repeat_every: Option<i64>,
+    /// 'day' | 'week' | 'month' — unit for `repeat_every`.
+    #[serde(default)]
+    pub repeat_unit: Option<String>,
+    /// YYYY-MM-DD anchor (a known dose date / starting point). The next due date counts
+    /// from the later of this and the med's latest logged dose.
+    #[serde(default)]
+    pub repeat_anchor: Option<String>,
 }
 
 /// One tablet strength / script of a medication, with its own count (migration 20240704).

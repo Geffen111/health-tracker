@@ -1,7 +1,7 @@
 use crate::models::{
     Medication, MedicationDose, MedicationFill, MedicationHistoryEntry, MedicationScheduleItem, MedicationSupply,
 };
-use chrono::{Local, NaiveDate};
+use chrono::{Local, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::State;
@@ -36,6 +36,79 @@ pub async fn list_medications(pool: State<'_, SqlitePool>) -> Result<Vec<Medicat
         .map_err(|e| e.to_string())
 }
 
+/// A repeating (non-daily) med and when its next dose is due. Computed here from the
+/// schedule and the logged doses so the Medication page, the Dashboard banner and any
+/// future consumer agree on what "due" means; the pages only display it.
+#[derive(Debug, Serialize)]
+pub struct MedicationDue {
+    pub medication_id: i64,
+    pub name: String,
+    pub repeat_every: i64,
+    pub repeat_unit: String,
+    /// The date the count started from (later of the anchor and the latest dose).
+    pub base_date: String,
+    pub next_due: String,
+    /// Days from today to `next_due`: 0 = due today, negative = overdue, positive = ahead.
+    pub days_until: i64,
+    /// 'due' (today) | 'overdue' (before today) | 'upcoming' (later).
+    pub status: String,
+}
+
+/// Every active med with a repeat schedule, including upcoming ones (the Medication page
+/// shows the next date; the Dashboard filters to due/overdue).
+#[tauri::command]
+pub async fn list_medication_due(pool: State<'_, SqlitePool>) -> Result<Vec<MedicationDue>, String> {
+    let meds = sqlx::query_as::<_, Medication>(
+        "SELECT * FROM medications WHERE active = 1 ORDER BY name",
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    // Latest real dose date per med (a 0-amount row is a skipped dose, not a dose taken).
+    let last_doses: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT medication_id, MAX(log_date) FROM medication_doses
+         WHERE COALESCE(dose_amount, 1) > 0 GROUP BY medication_id",
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let last_by_med: std::collections::HashMap<i64, NaiveDate> = last_doses
+        .iter()
+        .filter_map(|(id, d)| parse_day(d).map(|d| (*id, d)))
+        .collect();
+
+    let today = Local::now().date_naive();
+    let mut out = Vec::new();
+    for med in &meds {
+        let Some((every, unit)) = repeat_spec(med.repeat_every, med.repeat_unit.as_deref()) else {
+            continue;
+        };
+        let anchor = med.repeat_anchor.as_deref().and_then(parse_day);
+        let last = last_by_med.get(&med.id).copied();
+        let Some(base) = repeat_base(anchor, last) else { continue };
+        let Some(next) = add_repeat(base, every, &unit) else { continue };
+        let days_until = (next - today).num_days();
+        let status = if days_until < 0 {
+            "overdue"
+        } else if days_until == 0 {
+            "due"
+        } else {
+            "upcoming"
+        };
+        out.push(MedicationDue {
+            medication_id: med.id,
+            name: med.name.clone(),
+            repeat_every: every,
+            repeat_unit: unit,
+            base_date: base.to_string(),
+            next_due: next.to_string(),
+            days_until,
+            status: status.into(),
+        });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn create_medication(
     pool: State<'_, SqlitePool>,
@@ -46,13 +119,19 @@ pub async fn create_medication(
     category: Option<String>,
     default_time: Option<String>,
     med_type: Option<String>,
+    repeat_every: Option<i64>,
+    repeat_unit: Option<String>,
+    repeat_anchor: Option<String>,
 ) -> Result<Medication, String> {
+    let (every, unit, anchor) = repeat_fields(repeat_every, repeat_unit, repeat_anchor)?;
     let med = sqlx::query_as::<_, Medication>(
-        "INSERT INTO medications (name, short_code, default_dose, dose_unit, category, default_time, med_type)
-         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *"
+        "INSERT INTO medications (name, short_code, default_dose, dose_unit, category, default_time, med_type,
+                                  repeat_every, repeat_unit, repeat_anchor)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
     )
     .bind(&name).bind(&short_code).bind(default_dose).bind(&dose_unit).bind(&category)
     .bind(&default_time).bind(med_type.as_deref().unwrap_or("regular"))
+    .bind(every).bind(&unit).bind(&anchor)
     .fetch_one(&*pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -85,6 +164,12 @@ pub async fn update_medication(
     // cease/restart toggle don't wipe it). To actually clear a saved dose, the
     // edit form sends `clear_dose: true`.
     clear_dose: Option<bool>,
+    // Repeat schedule (non-daily meds). Omitted = leave unchanged; `clear_repeat`
+    // removes it; a positive `repeat_every` sets all three fields from the form.
+    repeat_every: Option<i64>,
+    repeat_unit: Option<String>,
+    repeat_anchor: Option<String>,
+    clear_repeat: Option<bool>,
 ) -> Result<Option<String>, String> {
     // Snapshot the current state so we can detect notable changes.
     let before = sqlx::query_as::<_, Medication>("SELECT * FROM medications WHERE id = ?")
@@ -148,6 +233,40 @@ pub async fn update_medication(
     if let Some(val) = med_type {
         sqlx::query("UPDATE medications SET med_type = ? WHERE id = ?")
             .bind(&val).bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    }
+    let old_repeat = repeat_spec(before.repeat_every, before.repeat_unit.as_deref());
+    let old_anchor = before.repeat_anchor.as_deref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if clear_repeat == Some(true) || matches!(repeat_every, Some(n) if n <= 0) {
+        if old_repeat.is_some() || old_anchor.is_some() {
+            record_history(&pool, id, &med_name, "repeat_changed", "Repeat schedule cleared", None, None).await;
+            banner = Some(format!("Recorded: {} repeat schedule cleared", med_name));
+        }
+        sqlx::query("UPDATE medications SET repeat_every = NULL, repeat_unit = NULL, repeat_anchor = NULL WHERE id = ?")
+            .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    } else if let Some(every) = repeat_every {
+        let unit_in = repeat_unit.or_else(|| before.repeat_unit.clone());
+        let (every_o, unit_o, anchor_o) = repeat_fields(Some(every), unit_in, repeat_anchor)?;
+        let new_repeat = repeat_spec(every_o, unit_o.as_deref());
+        if old_repeat != new_repeat || old_anchor != anchor_o {
+            let detail = match &old_repeat {
+                None => format!(
+                    "Repeat set: {}",
+                    describe_repeat(new_repeat.as_ref(), anchor_o.as_deref())
+                ),
+                Some(_) => format!(
+                    "Repeat changed: {} → {}",
+                    describe_repeat(old_repeat.as_ref(), old_anchor.as_deref()),
+                    describe_repeat(new_repeat.as_ref(), anchor_o.as_deref())
+                ),
+            };
+            record_history(&pool, id, &med_name, "repeat_changed", &detail, None, None).await;
+            if let Some((n, u)) = &new_repeat {
+                banner = Some(format!("Recorded: {} repeats {}", med_name, unit_label(*n, u)));
+            }
+        }
+        sqlx::query("UPDATE medications SET repeat_every = ?, repeat_unit = ?, repeat_anchor = ? WHERE id = ?")
+            .bind(every_o).bind(&unit_o).bind(&anchor_o).bind(id)
+            .execute(&*pool).await.map_err(|e| e.to_string())?;
     }
     if let Some(val) = active {
         if before.active != Some(val) {
@@ -459,6 +578,80 @@ const USAGE_MIN_DAYS: usize = 3;
 
 fn parse_day(d: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
+}
+
+// ── Repeat schedules (non-daily meds) ──
+//
+// A med can repeat every N days/weeks/months (e.g. Ozempic weekly, Omalizumab monthly).
+// The next due date is counted from the later of `repeat_anchor` and the med's latest
+// logged dose, plus the interval, so logging a dose moves it on without a stored
+// rollover. Only rows with a positive amount count as taken (0 = a skipped dose).
+// `addRepeat` in $lib/medSchedule.ts mirrors `add_repeat` for the form's live preview.
+
+/// Valid (every, unit) pair, or None when no repeat is configured.
+fn repeat_spec(every: Option<i64>, unit: Option<&str>) -> Option<(i64, String)> {
+    let every = every?;
+    let unit = unit?.trim().to_lowercase();
+    if every <= 0 || !matches!(unit.as_str(), "day" | "week" | "month") {
+        return None;
+    }
+    Some((every, unit))
+}
+
+fn unit_label(every: i64, unit: &str) -> String {
+    format!("every {} {}{}", every, unit, if every == 1 { "" } else { "s" })
+}
+
+/// Human description for the history log: "every 1 week, from 2026-12-14".
+fn describe_repeat(spec: Option<&(i64, String)>, anchor: Option<&str>) -> String {
+    match spec {
+        Some((n, u)) => match anchor {
+            Some(a) => format!("{}, from {}", unit_label(*n, u), a),
+            None => unit_label(*n, u),
+        },
+        None => "none".into(),
+    }
+}
+
+/// `base` plus `every` days/weeks/months. Months use the calendar (31 Jan + 1 month
+/// = 28/29 Feb), and the whole thing is checked so a silly interval can't overflow.
+fn add_repeat(base: NaiveDate, every: i64, unit: &str) -> Option<NaiveDate> {
+    match unit {
+        "day" => base.checked_add_signed(chrono::Duration::days(every)),
+        "week" => base.checked_add_signed(chrono::Duration::days(every.checked_mul(7)?)),
+        "month" => base.checked_add_months(Months::new(u32::try_from(every).ok()?)),
+        _ => None,
+    }
+}
+
+/// The date the next dose is counted from: the later of the anchor and latest dose.
+fn repeat_base(anchor: Option<NaiveDate>, last: Option<NaiveDate>) -> Option<NaiveDate> {
+    match (anchor, last) {
+        (Some(a), Some(d)) => Some(a.max(d)),
+        (a, d) => a.or(d),
+    }
+}
+
+/// Validate the three repeat fields from the form. A missing/zero interval clears the
+/// schedule (and drops the unit and anchor with it).
+fn repeat_fields(
+    every: Option<i64>,
+    unit: Option<String>,
+    anchor: Option<String>,
+) -> Result<(Option<i64>, Option<String>, Option<String>), String> {
+    let every = match every {
+        Some(n) if n > 0 => n,
+        _ => return Ok((None, None, None)),
+    };
+    let unit = unit.unwrap_or_default().trim().to_lowercase();
+    if !matches!(unit.as_str(), "day" | "week" | "month") {
+        return Err(format!("Repeat unit must be day, week or month (got '{unit}')"));
+    }
+    let anchor = match anchor.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(s) if parse_day(&s).is_none() => return Err(format!("Invalid repeat date: {s}")),
+        other => other,
+    };
+    Ok((Some(every), Some(unit), anchor))
 }
 
 /// A blank expiry clears it; anything else must be a real date.
@@ -777,6 +970,7 @@ mod tests {
         Medication {
             id: 1, name: "M".into(), short_code: None, default_dose, dose_unit: Some(unit.into()),
             category: None, active: Some(true), notes: None, default_time: None, med_type: None,
+            repeat_every: None, repeat_unit: None, repeat_anchor: None,
         }
     }
     fn supply(id: i64, strength: Option<f64>) -> MedicationSupply {
@@ -826,5 +1020,47 @@ mod tests {
         assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, Some(r#"{"999":1}"#))), vec![1.0, 1.0]);
         // NULL falls back to split_dose
         assert_eq!(dose_tablets(&m, &[&s4, &s8], &dose_with(12.0, None)), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn repeat_schedules_advance_by_days_weeks_and_calendar_months() {
+        let d = |s: &str| parse_day(s).unwrap();
+        assert_eq!(add_repeat(d("2026-12-14"), 1, "week"), Some(d("2026-12-21")));
+        assert_eq!(add_repeat(d("2026-12-14"), 7, "day"), Some(d("2026-12-21")));
+        assert_eq!(add_repeat(d("2026-12-14"), 1, "month"), Some(d("2027-01-14")));
+        assert_eq!(add_repeat(d("2026-12-01"), 1, "month"), Some(d("2027-01-01"))); // year rollover
+        assert_eq!(add_repeat(d("2027-01-31"), 1, "month"), Some(d("2027-02-28"))); // clamps to month end
+        assert_eq!(add_repeat(d("2028-01-31"), 1, "month"), Some(d("2028-02-29"))); // leap year
+        assert_eq!(add_repeat(d("2026-12-14"), 2, "month"), Some(d("2027-02-14")));
+        assert_eq!(add_repeat(d("2026-12-14"), 1, "fortnight"), None);
+    }
+
+    #[test]
+    fn repeat_fields_validate_unit_and_anchor() {
+        assert_eq!(repeat_fields(None, None, None).unwrap(), (None, None, None));
+        // Zero/blank interval clears and ignores any stray unit/anchor.
+        assert_eq!(
+            repeat_fields(Some(0), Some("week".into()), Some("2026-12-14".into())).unwrap(),
+            (None, None, None)
+        );
+        assert_eq!(
+            repeat_fields(Some(1), Some("Week".into()), Some(" 2026-12-14 ".into())).unwrap(),
+            (Some(1), Some("week".into()), Some("2026-12-14".into()))
+        );
+        assert!(repeat_fields(Some(1), Some("fortnight".into()), None).is_err());
+        assert!(repeat_fields(Some(1), Some("week".into()), Some("14/12/2026".into())).is_err());
+    }
+
+    #[test]
+    fn repeat_base_takes_the_later_of_anchor_and_last_dose() {
+        let d = |s: &str| parse_day(s).unwrap();
+        // A stale anchor doesn't drag the schedule back behind a newer logged dose.
+        assert_eq!(repeat_base(Some(d("2026-12-01")), Some(d("2026-12-14"))), Some(d("2026-12-14")));
+        // A newer anchor (e.g. date set by hand) wins over an older dose.
+        assert_eq!(repeat_base(Some(d("2026-12-20")), Some(d("2026-12-14"))), Some(d("2026-12-20")));
+        // Either alone is enough; neither means no due date yet.
+        assert_eq!(repeat_base(Some(d("2026-12-14")), None), Some(d("2026-12-14")));
+        assert_eq!(repeat_base(None, Some(d("2026-12-14"))), Some(d("2026-12-14")));
+        assert_eq!(repeat_base(None, None), None);
     }
 }

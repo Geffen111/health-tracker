@@ -9,6 +9,7 @@
   import { weekly, runPendingWeekly } from '$lib/stores/weekly.svelte';
   import { aiOn, features } from '$lib/stores/features.svelte';
   import { supplyAlerts, supplyName, type Supply, type SupplyAlert } from '$lib/medSupply';
+  import { dueText, type MedicationDue } from '$lib/medSchedule';
   import { resolveCSSVar } from '$lib/chartTheme';
   import { theme } from '$lib/stores/theme.svelte';
 
@@ -58,6 +59,8 @@
   let events = $state<any[]>([]);
   // Medications running low, needing a new script, or with a script about to expire.
   let medAlerts = $state<SupplyAlert[]>([]);
+  // Non-daily meds due today or overdue (upcoming ones stay off the dashboard).
+  let medDue = $state<MedicationDue[]>([]);
   // "Candesartan 4 mg" when the alerts name more than one strength of a med.
   function alertName(a: SupplyAlert): string {
     const several = new Set(medAlerts.filter((x) => x.med.id === a.med.id).map((x) => x.supply.id)).size > 1;
@@ -66,9 +69,14 @@
 
   onMount(async () => {
     if (features.medication) {
-      Promise.all([invoke<any[]>('list_medications'), invoke<Supply[]>('list_medication_supplies')])
-        .then(([meds, supplies]) => {
+      Promise.all([
+        invoke<any[]>('list_medications'),
+        invoke<Supply[]>('list_medication_supplies'),
+        invoke<MedicationDue[]>('list_medication_due'),
+      ])
+        .then(([meds, supplies, due]) => {
           medAlerts = supplies.flatMap((s) => supplyAlerts(meds.find((m) => m.id === s.medication_id), s));
+          medDue = due.filter((d) => d.status !== 'upcoming');
         })
         .catch(() => {});
     }
@@ -326,6 +334,7 @@
       if (e.subtype === 'dose_changed') {
         return `${e.title} dose changed${e.old_value && e.new_value ? ` — ${dose(e.old_value, e.unit)} → ${dose(e.new_value, e.unit)}` : ''}`;
       }
+      if (e.subtype === 'repeat_changed') return `${e.title} repeat schedule changed`;
       return MED_EVENT[e.subtype] ? `${MED_EVENT[e.subtype]} ${e.title}` : `${e.title} — ${e.subtype}`;
     }
     if (e.kind === 'exposure') return `Exposure: ${e.title}${e.detail ? ` (${e.detail})` : ''}`;
@@ -585,6 +594,20 @@
     {/if}
     <button class="wb-btn" onclick={() => runPendingWeekly()}>{weekly.error ? 'Try again' : 'Write summary'}</button>
   </div>
+{/if}
+
+{#if medDue.length}
+  {@const overdue = medDue.some((d) => d.status === 'overdue')}
+  <a href="/medication" class="weekly-banner med-banner" class:urgent={overdue}>
+    <span class="wb-icon">💊</span>
+    <span class="wb-text">
+      <strong>{overdue ? 'Medication overdue' : 'Medication due today'}</strong>
+      <span>
+        {#each medDue as d, i}{i ? ' · ' : ''}<span class:wb-error={d.status === 'overdue'}>{d.name}: {dueText(d)}</span>{/each}
+      </span>
+    </span>
+    <span class="wb-go">Medication →</span>
+  </a>
 {/if}
 
 {#if medAlerts.length}
