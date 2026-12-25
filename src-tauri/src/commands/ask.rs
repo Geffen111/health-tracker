@@ -42,6 +42,9 @@ medications(id, name, short_code, default_dose REAL, dose_unit, category, active
   - repeat_every/unit is an optional schedule for non-daily meds (e.g. weekly or monthly jabs); NULL = none. repeat_anchor is a known dose/starting date; the next dose is counted from the later of it and MAX(medication_doses.log_date), plus the interval (months use calendar months).
 medication_doses(id, medication_id, log_date, time_taken, dose_amount REAL, notes)
 
+medication_dose_steps(id, medication_id, change_date 'YYYY-MM-DD', action 'dose'|'cease', new_dose REAL, note, applied_at)
+  - planned dose changes (step up/down or cease) for a med; pending steps have applied_at NULL. A 'dose' step sets medications.default_dose to new_dose when applied; a 'cease' step sets active=0.
+
 blood_pressure(id, log_date, reading_num, time_taken, systolic INTEGER, diastolic INTEGER, pulse INTEGER, notes, source)  -- source: 'watch' if synced from the watch, else the device name typed in, or NULL
   - multiple readings per day (reading_num). A "deleted" reading has notes='DELETED' and null systolic/diastolic.
 

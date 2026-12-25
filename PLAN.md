@@ -76,6 +76,7 @@ Pacing view → activity & fatigue history → Dashboard
 | 18 | Activity load rework — four area scores (physical/social/cognitive/sensory), optional secondary activity per slot, per-slot load-mix override | ✅ Done 2026-12-20 — migration `20240712_activity_load_scores.sql`, see section below |
 | 16 | Weekly summary (`/weekly`) — Rust computes the week's figures against an 8-week baseline, the model writes them up; generated on the first launch after a week ends, Dashboard banner + sidebar dot, older weeks collapsed | ✅ Done 2026-10-01 — migration `20240628`, `commands/weekly.rs` |
 | 19 | Medication repeat schedules — optional "every N days/weeks/months from a date" for non-daily meds (e.g. weekly/monthly jabs); next due counted from the later of the anchor and latest logged dose; due/overdue badge and row highlight on Medication, Dashboard banner on the due date | ✅ Done 2026-12-26 — migration `20240713_medication_repeat.sql`, `list_medication_due` |
+| 20 | Planned dose changes — dated "Dose plan" steps per medication (set dose up/down or cease) with optional note; reminded on the change date and while overdue on Medication and Dashboard, applied on the Medication page (updates usual dose / ceases, logged to history) | ✅ Done 2026-12-26 — migration `20240714_medication_dose_steps.sql` |
 
 **AI integration (Phase 10):** OpenRouter (`deepseek/deepseek-v4-flash`), mirroring Family
 Finance. `commands/ai.rs` (shared client), `commands/ask.rs` (hybrid text-to-SQL — schema sent,

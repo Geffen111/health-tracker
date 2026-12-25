@@ -61,15 +61,75 @@ export function repeatBase(
   return a || l || null;
 }
 
-/** "due today" / "overdue by 5 days" / "due in 3 days". */
-export function dueText(d: MedicationDue): string {
-  if (d.status === 'due') return 'due today';
-  if (d.status === 'overdue') {
-    const n = Math.abs(d.days_until);
+/** "due today" / "overdue by 5 days" / "due in 3 days" for any dated item. */
+export function timingText(status: string, daysUntil: number): string {
+  if (status === 'due') return 'due today';
+  if (status === 'overdue') {
+    const n = Math.abs(daysUntil);
     return `overdue by ${n} day${n === 1 ? '' : 's'}`;
   }
-  const n = d.days_until;
+  const n = daysUntil;
   return `due in ${n} day${n === 1 ? '' : 's'}`;
+}
+
+/** "due today" / "overdue by 5 days" / "due in 3 days". */
+export function dueText(d: MedicationDue): string {
+  return timingText(d.status, d.days_until);
+}
+
+// ── Planned dose changes (step up / down / cease) ──
+
+export interface MedicationStep {
+  id: number;
+  medication_id: number;
+  medication_name: string;
+  dose_unit: string | null;
+  /** YYYY-MM-DD the new dose starts. */
+  change_date: string;
+  action: 'dose' | 'cease';
+  new_dose: number | null;
+  note: string | null;
+  /** Days from today to change_date: 0 = due today, negative = overdue, positive = ahead. */
+  days_until: number;
+  status: 'due' | 'overdue' | 'upcoming';
+}
+
+function fmtDose(n: number | null | undefined): string {
+  return n == null ? '—' : String(Math.round(n * 100) / 100);
+}
+
+/** "10 mg" (unit optional). */
+export function stepDoseLabel(s: Pick<MedicationStep, 'new_dose' | 'dose_unit'>): string {
+  const d = fmtDose(s.new_dose);
+  return s.dose_unit ? `${d} ${s.dose_unit}` : d;
+}
+
+/** Timing of a step against today: "due today" / "overdue by 2 days" / "in 5 days". */
+export function stepTimingText(s: MedicationStep): string {
+  if (s.status === 'upcoming') {
+    const n = s.days_until;
+    return `in ${n} day${n === 1 ? '' : 's'}`;
+  }
+  return timingText(s.status, s.days_until);
+}
+
+/** Short badge text on the Medication row. */
+export function stepBadgeText(s: MedicationStep): string {
+  const dose = stepDoseLabel(s);
+  if (s.action === 'cease') {
+    if (s.status === 'due') return 'Stop due today';
+    if (s.status === 'overdue') return `Stop overdue · ${Math.abs(s.days_until)}d`;
+    return `Stop ${formatDate(s.change_date)}`;
+  }
+  if (s.status === 'due') return `Change to ${dose} today`;
+  if (s.status === 'overdue') return `Change to ${dose} overdue`;
+  return `Change to ${dose} · ${formatDate(s.change_date)}`;
+}
+
+/** One line for the Dashboard banner, e.g. "Prednisolone: change to 10 mg — due today". */
+export function stepReminderText(s: MedicationStep): string {
+  const target = s.action === 'cease' ? 'stop the medication' : `change to ${stepDoseLabel(s)}`;
+  return `${s.medication_name}: ${target} — ${timingText(s.status, s.days_until)}`;
 }
 
 /** Short badge text for the Medication row. */

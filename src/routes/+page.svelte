@@ -9,7 +9,7 @@
   import { weekly, runPendingWeekly } from '$lib/stores/weekly.svelte';
   import { aiOn, features } from '$lib/stores/features.svelte';
   import { supplyAlerts, supplyName, type Supply, type SupplyAlert } from '$lib/medSupply';
-  import { dueText, type MedicationDue } from '$lib/medSchedule';
+  import { dueText, stepReminderText, type MedicationDue, type MedicationStep } from '$lib/medSchedule';
   import { resolveCSSVar } from '$lib/chartTheme';
   import { theme } from '$lib/stores/theme.svelte';
 
@@ -61,6 +61,13 @@
   let medAlerts = $state<SupplyAlert[]>([]);
   // Non-daily meds due today or overdue (upcoming ones stay off the dashboard).
   let medDue = $state<MedicationDue[]>([]);
+  // Planned dose changes (step up/down/cease) due today or overdue.
+  let stepReminders = $state<MedicationStep[]>([]);
+  // Everything the medication reminder banner lists, repeat doses then planned changes.
+  let medReminders = $derived([
+    ...medDue.map((d) => ({ text: `${d.name}: ${dueText(d)}`, overdue: d.status === 'overdue' })),
+    ...stepReminders.map((s) => ({ text: stepReminderText(s), overdue: s.status === 'overdue' })),
+  ]);
   // "Candesartan 4 mg" when the alerts name more than one strength of a med.
   function alertName(a: SupplyAlert): string {
     const several = new Set(medAlerts.filter((x) => x.med.id === a.med.id).map((x) => x.supply.id)).size > 1;
@@ -73,10 +80,12 @@
         invoke<any[]>('list_medications'),
         invoke<Supply[]>('list_medication_supplies'),
         invoke<MedicationDue[]>('list_medication_due'),
+        invoke<MedicationStep[]>('list_medication_steps'),
       ])
-        .then(([meds, supplies, due]) => {
+        .then(([meds, supplies, due, steps]) => {
           medAlerts = supplies.flatMap((s) => supplyAlerts(meds.find((m) => m.id === s.medication_id), s));
           medDue = due.filter((d) => d.status !== 'upcoming');
+          stepReminders = steps.filter((s) => s.status !== 'upcoming');
         })
         .catch(() => {});
     }
@@ -596,14 +605,14 @@
   </div>
 {/if}
 
-{#if medDue.length}
-  {@const overdue = medDue.some((d) => d.status === 'overdue')}
+{#if medReminders.length}
+  {@const overdue = medReminders.some((r) => r.overdue)}
   <a href="/medication" class="weekly-banner med-banner" class:urgent={overdue}>
     <span class="wb-icon">💊</span>
     <span class="wb-text">
       <strong>{overdue ? 'Medication overdue' : 'Medication due today'}</strong>
       <span>
-        {#each medDue as d, i}{i ? ' · ' : ''}<span class:wb-error={d.status === 'overdue'}>{d.name}: {dueText(d)}</span>{/each}
+        {#each medReminders as r, i}{i ? ' · ' : ''}<span class:wb-error={r.overdue}>{r.text}</span>{/each}
       </span>
     </span>
     <span class="wb-go">Medication →</span>

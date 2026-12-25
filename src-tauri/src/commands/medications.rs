@@ -109,6 +109,212 @@ pub async fn list_medication_due(pool: State<'_, SqlitePool>) -> Result<Vec<Medi
     Ok(out)
 }
 
+// ── Planned dose changes (step up / down / cease) ──
+//
+// Each row in `medication_dose_steps` is a dated step. It is reminded on its change_date
+// (and stays overdue) until applied, which sets the med's default dose (or ceases it) and
+// logs the change to medication_history. Steps are never applied automatically — applying
+// is an explicit click on the Medication page, so a change the prescriber never made
+// can't be silently applied.
+
+/// A pending planned dose change with its timing relative to today.
+#[derive(Debug, Serialize)]
+pub struct MedicationStepView {
+    pub id: i64,
+    pub medication_id: i64,
+    pub medication_name: String,
+    pub dose_unit: Option<String>,
+    pub change_date: String,
+    /// 'dose' (set default dose to new_dose) or 'cease'.
+    pub action: String,
+    pub new_dose: Option<f64>,
+    pub note: Option<String>,
+    /// Days from today to change_date: 0 = due today, negative = overdue, positive = ahead.
+    pub days_until: i64,
+    /// 'due' (today) | 'overdue' | 'upcoming'.
+    pub status: String,
+}
+
+fn step_fields(
+    change_date: String,
+    action: String,
+    new_dose: Option<f64>,
+    note: Option<String>,
+) -> Result<(String, String, Option<f64>, Option<String>), String> {
+    let date = change_date.trim().to_string();
+    if parse_day(&date).is_none() {
+        return Err(format!("Invalid change date: {date}"));
+    }
+    let action = action.trim().to_lowercase();
+    if !matches!(action.as_str(), "dose" | "cease") {
+        return Err(format!("Change type must be dose or cease (got '{action}')"));
+    }
+    let new_dose = if action == "dose" {
+        match new_dose {
+            Some(d) if d.is_finite() && d > 0.0 => Some(d),
+            _ => return Err("New dose must be more than zero".into()),
+        }
+    } else {
+        None
+    };
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    Ok((date, action, new_dose, note))
+}
+
+/// Pending planned changes for active meds, soonest first (the Medication page and the
+/// Dashboard's due banner both read this).
+#[tauri::command]
+pub async fn list_medication_steps(pool: State<'_, SqlitePool>) -> Result<Vec<MedicationStepView>, String> {
+    let rows: Vec<(i64, i64, String, Option<String>, String, String, Option<f64>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT s.id, s.medication_id, m.name, m.dose_unit, s.change_date, s.action, s.new_dose, s.note
+             FROM medication_dose_steps s JOIN medications m ON m.id = s.medication_id
+             WHERE s.applied_at IS NULL AND m.active = 1
+             ORDER BY s.change_date, s.id",
+        )
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let today = Local::now().date_naive();
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, medication_id, medication_name, dose_unit, change_date, action, new_dose, note) in rows {
+        let Some(date) = parse_day(&change_date) else { continue };
+        let days_until = (date - today).num_days();
+        let status = if days_until < 0 {
+            "overdue"
+        } else if days_until == 0 {
+            "due"
+        } else {
+            "upcoming"
+        };
+        out.push(MedicationStepView {
+            id,
+            medication_id,
+            medication_name,
+            dose_unit,
+            change_date,
+            action,
+            new_dose,
+            note,
+            days_until,
+            status: status.into(),
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn add_medication_step(
+    pool: State<'_, SqlitePool>,
+    medication_id: i64,
+    change_date: String,
+    action: String,
+    new_dose: Option<f64>,
+    note: Option<String>,
+) -> Result<i64, String> {
+    let (date, action, dose, note) = step_fields(change_date, action, new_dose, note)?;
+    sqlx::query(
+        "INSERT INTO medication_dose_steps (medication_id, change_date, action, new_dose, note)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(medication_id).bind(&date).bind(&action).bind(dose).bind(&note)
+    .execute(&*pool)
+    .await
+    .map(|r| r.last_insert_rowid())
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_medication_step(
+    pool: State<'_, SqlitePool>,
+    id: i64,
+    change_date: String,
+    action: String,
+    new_dose: Option<f64>,
+    note: Option<String>,
+) -> Result<(), String> {
+    let (date, action, dose, note) = step_fields(change_date, action, new_dose, note)?;
+    let done = sqlx::query(
+        "UPDATE medication_dose_steps SET change_date = ?, action = ?, new_dose = ?, note = ?
+         WHERE id = ? AND applied_at IS NULL",
+    )
+    .bind(&date).bind(&action).bind(dose).bind(&note).bind(id)
+    .execute(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if done.rows_affected() == 0 {
+        return Err("Planned change not found or already applied".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_medication_step(pool: State<'_, SqlitePool>, id: i64) -> Result<(), String> {
+    sqlx::query("DELETE FROM medication_dose_steps WHERE id = ?")
+        .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Apply a planned change: a 'dose' step sets the med's default dose; a 'cease' step
+/// ceases it. Both are written to medication_history, and the step is marked applied.
+/// Applying a step whose dose already matches marks it done without a duplicate history
+/// entry. Returns the banner message to toast (None when nothing about the med changed).
+#[tauri::command]
+pub async fn apply_medication_step(
+    pool: State<'_, SqlitePool>,
+    id: i64,
+) -> Result<Option<String>, String> {
+    let step: Option<(i64, String, Option<f64>)> = sqlx::query_as(
+        "SELECT medication_id, action, new_dose FROM medication_dose_steps
+         WHERE id = ? AND applied_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((med_id, action, new_dose)) = step else {
+        return Err("Planned change not found or already applied".into());
+    };
+    let med = sqlx::query_as::<_, Medication>("SELECT * FROM medications WHERE id = ?")
+        .bind(med_id)
+        .fetch_optional(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Medication not found".to_string())?;
+    if med.active != Some(true) {
+        return Err(format!("{} is ceased — restart it first", med.name));
+    }
+    let unit = med.dose_unit.clone().unwrap_or_else(|| "mg".into());
+    let mut banner: Option<String> = None;
+    if action == "cease" {
+        record_history(
+            &pool, med_id, &med.name, "ceased",
+            &format!("Ceased {} (planned change)", med.name), None, None,
+        ).await;
+        sqlx::query("UPDATE medications SET active = 0 WHERE id = ?")
+            .bind(med_id).execute(&*pool).await.map_err(|e| e.to_string())?;
+        banner = Some(format!("{} ceased as planned", med.name));
+    } else if let Some(new_dose) = new_dose {
+        if med.default_dose != Some(new_dose) {
+            let old = med.default_dose.map(|d| format!("{}", d));
+            record_history(
+                &pool, med_id, &med.name, "dose_changed",
+                &format!(
+                    "Default dose changed {} → {} {} (planned change)",
+                    old.clone().unwrap_or_else(|| "—".into()), new_dose, unit
+                ),
+                old, Some(format!("{}", new_dose)),
+            ).await;
+            banner = Some(format!("{} dose now {} {}", med.name, new_dose, unit));
+        }
+        sqlx::query("UPDATE medications SET default_dose = ? WHERE id = ?")
+            .bind(new_dose).bind(med_id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    }
+    sqlx::query("UPDATE medication_dose_steps SET applied_at = datetime('now') WHERE id = ?")
+        .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    Ok(banner)
+}
+
 #[tauri::command]
 pub async fn create_medication(
     pool: State<'_, SqlitePool>,
@@ -379,6 +585,8 @@ pub async fn delete_medication(pool: State<'_, SqlitePool>, id: i64) -> Result<(
     sqlx::query("DELETE FROM medication_fills WHERE medication_id = ?")
         .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM medication_supplies WHERE medication_id = ?")
+        .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM medication_dose_steps WHERE medication_id = ?")
         .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM medications WHERE id = ?")
         .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
@@ -1062,5 +1270,22 @@ mod tests {
         assert_eq!(repeat_base(Some(d("2026-12-14")), None), Some(d("2026-12-14")));
         assert_eq!(repeat_base(None, Some(d("2026-12-14"))), Some(d("2026-12-14")));
         assert_eq!(repeat_base(None, None), None);
+    }
+
+    #[test]
+    fn step_fields_validate_date_action_and_dose() {
+        assert_eq!(
+            step_fields(" 2027-01-15 ".into(), "DOSE".into(), Some(10.0), Some("  ".into())).unwrap(),
+            ("2027-01-15".into(), "dose".into(), Some(10.0), None)
+        );
+        // A cease step drops any dose passed with it.
+        assert_eq!(
+            step_fields("2027-01-20".into(), "cease".into(), Some(5.0), Some("stop".into())).unwrap(),
+            ("2027-01-20".into(), "cease".into(), None, Some("stop".into()))
+        );
+        assert!(step_fields("15/01/2027".into(), "dose".into(), Some(10.0), None).is_err());
+        assert!(step_fields("2027-01-15".into(), "reduce".into(), Some(10.0), None).is_err());
+        assert!(step_fields("2027-01-15".into(), "dose".into(), None, None).is_err());
+        assert!(step_fields("2027-01-15".into(), "dose".into(), Some(0.0), None).is_err());
     }
 }

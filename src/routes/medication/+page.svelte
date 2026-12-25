@@ -16,7 +16,7 @@
   } from '$lib/medSupply';
   import {
     repeatLabel, addRepeat, repeatBase, dueBadgeText,
-    type MedicationDue,
+    stepBadgeText, stepTimingText, type MedicationDue, type MedicationStep,
   } from '$lib/medSchedule';
 
   let medications = $state<any[]>([]);
@@ -25,6 +25,7 @@
   let todayDoses = $state<any[]>([]);
   let allDoses = $state<any[]>([]);   // every logged dose, for the history tree
   let medDue = $state<MedicationDue[]>([]);    // next due dates for non-daily repeats
+  let steps = $state<MedicationStep[]>([]);    // pending planned dose changes
   let loading = $state(true);
 
 
@@ -138,6 +139,7 @@
   function openSupplyFor(medId: number) {
     useBulkId = null;
     openId = null;
+    planId = null;
     supplyId = medId;
   }
   // The row's badges: one per supply ("8 mg · 23 days"), then any script reminders.
@@ -182,7 +184,7 @@
 
   async function loadAll() {
     try {
-      const [meds, sched, hist, doses, all, morningTime, eveningTime, due] = await Promise.all([
+      const [meds, sched, hist, doses, all, morningTime, eveningTime, due, pendingSteps] = await Promise.all([
         invoke<any[]>('list_medications'),
         invoke<any[]>('get_medication_schedule', { medicationId: null }),
         invoke<any[]>('get_medication_history', { medicationId: null }),
@@ -191,6 +193,7 @@
         invoke<string | null>('get_db_setting', { key: 'morning_bulk_time' }),
         invoke<string | null>('get_db_setting', { key: 'evening_bulk_time' }),
         invoke<MedicationDue[]>('list_medication_due'),
+        invoke<MedicationStep[]>('list_medication_steps'),
       ]);
       medications = meds;
       schedule = sched;
@@ -198,6 +201,7 @@
       todayDoses = doses;
       allDoses = all;
       medDue = due;
+      steps = pendingSteps;
       dbMorningTime = morningTime || '07:00';
       dbEveningTime = eveningTime || '20:00';
     } catch (e) {
@@ -246,6 +250,93 @@
     const next = addRepeat(base, n, edit.repeatUnit);
     return next ? `Next due ${formatDateLong(next)}` : '';
   });
+
+  // ── Planned dose changes (step up / down / cease) ──
+  let planId = $state<number | null>(null);
+  let newStep = $state({ change_date: today, action: 'dose', new_dose: '', note: '' });
+  function stepsFor(medId: number): MedicationStep[] {
+    return steps
+      .filter((s) => s.medication_id === medId)
+      .sort((a, b) => a.change_date.localeCompare(b.change_date) || a.id - b.id);
+  }
+  // The one to show on the row: overdue first, then due, then the nearest upcoming.
+  function nextStep(medId: number): MedicationStep | undefined {
+    const mine = stepsFor(medId);
+    return mine.find((s) => s.status === 'overdue') ?? mine.find((s) => s.status === 'due') ?? mine[0];
+  }
+  // Anything needing attention today: a repeat dose OR a planned dose change.
+  function attentionStatus(medId: number): 'overdue' | 'due' | null {
+    const d = dueFor(medId);
+    if (d?.status === 'overdue' || steps.some((s) => s.medication_id === medId && s.status === 'overdue')) return 'overdue';
+    if (d?.status === 'due' || steps.some((s) => s.medication_id === medId && s.status === 'due')) return 'due';
+    return null;
+  }
+  async function loadSteps() {
+    try { steps = await invoke<MedicationStep[]>('list_medication_steps'); } catch (e) { console.error('Error loading dose plan:', e); }
+  }
+  function openPlan(medId: number) {
+    openId = null;
+    supplyId = null;
+    manageScheduleId = null;
+    planId = planId === medId ? null : medId;
+    newStep = { change_date: today, action: 'dose', new_dose: '', note: '' };
+  }
+  function parseStepDose(step: { action: string; new_dose: unknown }): number | null {
+    if (step.action !== 'dose') return null;
+    const n = parseFloat(String(step.new_dose ?? '').trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  async function addStep(medId: number) {
+    if (!newStep.change_date) { showToast('Pick a change date', 'error'); return; }
+    const dose = parseStepDose(newStep);
+    if (newStep.action === 'dose' && dose == null) { showToast('Enter the new dose', 'error'); return; }
+    try {
+      await invoke('add_medication_step', {
+        medicationId: medId,
+        changeDate: newStep.change_date,
+        action: newStep.action,
+        newDose: dose,
+        note: newStep.note.trim() || null,
+      });
+      newStep = { change_date: today, action: 'dose', new_dose: '', note: '' };
+      await loadSteps();
+      showToast('Planned change added');
+    } catch (e) {
+      showToast(`Couldn't add the change: ${e}`, 'error');
+    }
+  }
+  async function saveStep(st: MedicationStep) {
+    const dose = parseStepDose(st);
+    if (st.action === 'dose' && dose == null) { showToast('Enter the new dose', 'error'); return; }
+    try {
+      await invoke('update_medication_step', {
+        id: st.id,
+        changeDate: st.change_date,
+        action: st.action,
+        newDose: dose,
+        note: (st.note ?? '').trim() || null,
+      });
+      await loadSteps();
+      showToast('Planned change saved');
+    } catch (e) {
+      showToast(`Couldn't save the change: ${e}`, 'error');
+    }
+  }
+  async function applyStep(st: MedicationStep) {
+    try {
+      const banner = await invoke<string | null>('apply_medication_step', { id: st.id });
+      if (st.action === 'cease') planId = null;
+      await Promise.all([loadAll(), loadSupplies()]);
+      showToast(banner ?? `${st.medication_name} marked done`);
+    } catch (e) {
+      showToast(`Couldn't apply the change: ${e}`, 'error');
+    }
+  }
+  async function removeStep(st: MedicationStep) {
+    await invoke('delete_medication_step', { id: st.id });
+    await loadSteps();
+    showToast('Planned change removed');
+  }
   // Ceased meds drop off the regular/occasional lists into their own section.
   let regularMeds = $derived(medications.filter((m) => !isOccasional(m) && m.active));
   let occasionalMeds = $derived(medications.filter((m) => isOccasional(m) && m.active));
@@ -840,6 +931,7 @@
         {/if}
         {#each section.meds as med}
           {@const due = dueFor(med.id)}
+          {@const plan = nextStep(med.id)}
           {#if editId === med.id}
             <div class="med-edit">
               <input class="edit-name" bind:value={edit.name} placeholder="Name" />
@@ -872,8 +964,8 @@
               class="med-row two-line"
               class:dimmed={!med.active}
               class:menu-open={openMenuId === med.id}
-              class:due-today={med.active && due?.status === 'due'}
-              class:overdue={med.active && due?.status === 'overdue'}
+              class:due-today={med.active && attentionStatus(med.id) === 'due'}
+              class:overdue={med.active && attentionStatus(med.id) === 'overdue'}
             >
               <div class="med-line">
                 <div class="med-info">
@@ -884,6 +976,13 @@
                     {:else}
                       <button class="due-badge {due.status}" onclick={() => openDose(med, null)} title={`Log this dose (${repeatLabel(due.repeat_every, due.repeat_unit)})`}>{dueBadgeText(due)}</button>
                     {/if}
+                  {/if}
+                  {#if med.active && plan}
+                    <button
+                      class="due-badge {plan.status}"
+                      onclick={() => openPlan(med.id)}
+                      title={`Dose plan · ${stepTimingText(plan)}${plan.note ? ` · ${plan.note}` : ''}`}
+                    >{stepBadgeText(plan)}</button>
                   {/if}
                   {#if medDetail(med)}<div class="med-detail">{medDetail(med)}</div>{/if}
                   {#if !med.active}<span class="ceased-badge">Ceased</span>{/if}
@@ -915,6 +1014,10 @@
                         <button class="menu-item" role="menuitem" onclick={() => { startManageSchedule(med.id); openMenuId = null; }}>
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
                           Manage buttons
+                        </button>
+                        <button class="menu-item" role="menuitem" onclick={() => { if (planId !== med.id) openPlan(med.id); openMenuId = null; }}>
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4M16 2v4M3 10h18"/><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M8 15h8M12 11v8"/></svg>
+                          Dose plan
                         </button>
                       {/if}
                       <button class="menu-item danger" role="menuitem" onclick={() => { removeMed(med); openMenuId = null; }}>
@@ -995,6 +1098,56 @@
                 </div>
                 <div class="schedule-actions">
                   <button class="dose-cancel" onclick={() => manageScheduleId = null}>Done</button>
+                </div>
+              </div>
+            {/if}
+            {#if planId === med.id}
+              <div class="schedule-edit dose-plan">
+                <div class="schedule-header">Dose change plan</div>
+                <div class="routine-hint">
+                  Planned step up / step down / cease. Each shows as a reminder on its date (Medication page and Dashboard) and
+                  stays until applied or deleted. Apply updates the usual dose (or ceases the med) and records it in history.
+                </div>
+                {#if stepsFor(med.id).length === 0}
+                  <div class="routine-hint">No planned changes yet — add one below (e.g. “2027-01-15 → 10 mg”).</div>
+                {/if}
+                {#each stepsFor(med.id) as st (st.id)}
+                  <div class="plan-row">
+                    <input type="date" bind:value={st.change_date} class="edit-sm wide" aria-label="Change date" />
+                    <select bind:value={st.action} class="edit-sm repeat-select" aria-label="Change type">
+                      <option value="dose">Set dose</option>
+                      <option value="cease">Cease</option>
+                    </select>
+                    {#if st.action === 'dose'}
+                      <input bind:value={st.new_dose} class="edit-sm" inputmode="decimal" placeholder="Dose" aria-label="New dose" />
+                      <span class="dose-unit">{med.dose_unit || 'mg'}</span>
+                    {/if}
+                    <input bind:value={st.note} class="edit-sm wide" placeholder="Note (optional)" aria-label="Note" />
+                    <span class="plan-status {st.status}">{stepTimingText(st)}</span>
+                    {#if st.status !== 'upcoming'}
+                      <button class="dose-save" onclick={() => applyStep(st)} title="Apply this change now">Apply</button>
+                    {/if}
+                    <button class="dose-cancel" onclick={() => saveStep(st)}>Save</button>
+                    <button class="icon-btn danger" onclick={() => removeStep(st)} aria-label="Delete planned change">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                    </button>
+                  </div>
+                {/each}
+                <div class="plan-row new">
+                  <input type="date" bind:value={newStep.change_date} class="edit-sm wide" aria-label="New change date" />
+                  <select bind:value={newStep.action} class="edit-sm repeat-select" aria-label="New change type">
+                    <option value="dose">Set dose</option>
+                    <option value="cease">Cease</option>
+                  </select>
+                  {#if newStep.action === 'dose'}
+                    <input bind:value={newStep.new_dose} class="edit-sm" inputmode="decimal" placeholder="Dose" aria-label="New dose" />
+                    <span class="dose-unit">{med.dose_unit || 'mg'}</span>
+                  {/if}
+                  <input bind:value={newStep.note} class="edit-sm wide" placeholder="Note (optional)" aria-label="Note" />
+                  <button class="dose-save" onclick={() => addStep(med.id)}>Add</button>
+                </div>
+                <div class="schedule-actions">
+                  <button class="dose-cancel" onclick={() => planId = null}>Done</button>
                 </div>
               </div>
             {/if}
@@ -1259,6 +1412,11 @@
   .schedule-header { font-size:12px; font-weight:700; color:var(--ts); text-transform:uppercase; letter-spacing:0.05em; }
   .schedule-slot-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .schedule-slot-row.new { margin-top:4px; padding-top:10px; border-top:1px dashed var(--border); }
+  .plan-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .plan-row.new { margin-top:4px; padding-top:10px; border-top:1px dashed var(--border); }
+  .plan-status { font-size:11px; font-weight:700; color:var(--tm); white-space:nowrap; }
+  .plan-status.due { color:var(--amber-fg); }
+  .plan-status.overdue { color:var(--red-fg); }
   .edit-sm.wide { flex:1; min-width:140px; }
   .schedule-actions { display:flex; justify-content:flex-end; margin-top:4px; }
 
